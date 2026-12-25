@@ -11,7 +11,7 @@ from typing import Callable, List
 from config import llm_config
 
 
-async def inner_model_api(sys_content: str, user_content: str):
+async def inner_model_api(sys_content: str, user_content: str, request_delay: int = 0):
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {llm_config['MODEL_KEY']}"
@@ -30,6 +30,7 @@ async def inner_model_api(sys_content: str, user_content: str):
         retries = 3
         while retries > 0:
             try:
+                await asyncio.sleep(request_delay)
                 async with client.post(llm_config['BASE_URL'], json=post_data, headers=headers) as response:
                     res_data = await response.json()
                     res_data = res_data['choices'][0]['message']['content']
@@ -58,9 +59,10 @@ async def inner_model_api(sys_content: str, user_content: str):
     return res_data
 
 
-async def async_llm_batch_queries(model_api: Callable, sys_contents: List[str], user_contents: List[str]):
-    results = await asyncio.gather(*(model_api(sys_content, user_content)
-                                     for sys_content, user_content in zip(sys_contents, user_contents)))
+async def async_llm_batch_queries(model_api: Callable, sys_contents: List[str], user_contents: List[str],
+                                  request_interval: int = 0):
+    results = await asyncio.gather(*(model_api(sys_content, user_content, request_interval*i)
+                                     for i, (sys_content, user_content) in enumerate(zip(sys_contents, user_contents))))
     return results
 
 

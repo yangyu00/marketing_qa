@@ -51,6 +51,7 @@ async def marketing_qa(config):
     LOCAL_INPUT_DIR = config["LOCAL_INPUT_DIR"]
     LOCAL_OUTPUT_DIR = config["LOCAL_OUTPUT_DIR"]
     BATCH_SIZE = config["BATCH_SIZE"]
+    REQUEST_INTERVAL = int(config["REQUEST_INTERVAL"])
     TYPE_IDS = config["TYPE_IDS"]
 
     # 待质检文件路径
@@ -90,7 +91,6 @@ async def marketing_qa(config):
           open(csv_error_path, mode='a', newline='', encoding='utf-8') as error_file,
           open(csv_skip_path, mode='a', newline='', encoding='utf-8') as skip_file):
         for chunk_rows in read_large_fixed_field_csv(input_fn, num_fields=38, chunksize=BATCH_SIZE):
-            await asyncio.sleep(30)
             sys_contents = []
             user_contents = []
             outputs = []
@@ -114,7 +114,7 @@ async def marketing_qa(config):
                     skip_file.write('\t'.join(str(i) for i in row[1:]))
                     skip_file.write('\n')
 
-            llm_results = await async_llm_batch_queries(model_api, sys_contents, user_contents)
+            llm_results = await async_llm_batch_queries(model_api, sys_contents, user_contents, REQUEST_INTERVAL)
 
             for raw_idx, (one_output, one_llm_result) in enumerate(zip(outputs, llm_results)):
                 # 如果大模型返回为空，说明生成失败，将原始数据写入错误文档

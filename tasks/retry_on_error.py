@@ -23,6 +23,7 @@ async def retry_on_error(config):
     prompt_registry = prompts.prompt_registry
 
     BATCH_SIZE = config["BATCH_SIZE"]
+    REQUEST_INTERVAL = int(config["REQUEST_INTERVAL"])
     TYPE_IDS = config["TYPE_IDS"]
 
     # 第一阶段，单条错误文本分析
@@ -67,7 +68,7 @@ async def retry_on_error(config):
                         error_file.write('\t'.join(str(i) for i in row[1:]))
                         error_file.write('\n')
 
-                llm_results = await async_llm_batch_queries(model_api, sys_contents, user_contents)
+                llm_results = await async_llm_batch_queries(model_api, sys_contents, user_contents, REQUEST_INTERVAL)
 
                 for raw_idx, (one_output, one_llm_result) in enumerate(zip(outputs, llm_results)):
                     # 如果大模型返回为空，说明生成失败，将原始数据写入错误文档

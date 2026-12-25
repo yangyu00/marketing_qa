@@ -13,7 +13,8 @@ scheduler_config = {
 # 业务配置
 QA_config = {
     "TYPE_IDS": ['101', '102', '103', '104', '105', '201', '301', '302', '401'],
-    "BATCH_SIZE": 2,
+    "BATCH_SIZE": 5,
+    "REQUEST_INTERVAL": 2,
     "ERROR_RETRIES": 2
 }
 
@@ -58,11 +59,6 @@ mysql_config = {
 #     "MODEL_KEY": "sk--eAzNvn_n7UrCvUZPIn5IA"
 # }
 
-# llm_config = {
-#     "BASE_URL": "http://134.84.255.13:23471/v1/chat/completions",
-#     "MODEL_NAME": "bigdata-deepseek-32B",
-#     "MODEL_KEY": "sk-kQaM92wioSWg0KRB_Da-mw"
-# }
 
 llm_config = {
     "BASE_URL": "http://134.84.255.13:23471/v1/chat/completions",
@@ -70,11 +66,11 @@ llm_config = {
     "MODEL_KEY": "sk-PxwP10Ndr_vJZ-s2sbTE2A"
 }
 
-# llm_config = {
-#     "BASE_URL": "http://134.84.255.13:23471/v1/chat/completions",
-#     "MODEL_NAME": "Qwen2.5-32B",
-#     "MODEL_KEY": "sk-sW6O8bgXxGReJdcaIuGbwg"
-# }
+#llm_config = {
+#    "BASE_URL": "http://134.84.255.13:23471/v1/chat/completions",
+#    "MODEL_NAME": "bigdata-deepseek-32B",
+#    "MODEL_KEY": "sk-13vaE7FS6hPMQ8TMzDTQNA"
+#}
 
 
 # 服务启动命令

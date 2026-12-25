@@ -10,6 +10,8 @@ type_ids = ['401']
 class QaInput(QaInputBase):
     def __init__(self, type_, op_time, product_no, city_name, flow_num, seat_text, user_text, *res):
         super().__init__(type_, op_time, product_no, city_name, flow_num, seat_text, user_text)
+        self.seat_text_2 = res[-3]
+        self.user_text_2 = res[-2]
         self.business_definition = res[-1]
 
 
@@ -68,7 +70,6 @@ sys_prompt = """
 ```json
 {
   "编号": 整数, //直接映射输入编号
-  "号码": 字符串, //直接映射输入号码
   "质检1结果": 枚举值, // 仅允许：'是'（客户要求退订）或'否'（客户未要求退订）
   "质检1说明": 字符串, // 引用通话原文作为证据，说明判定依据。如为'否'，需说明客户诉求性质
   "质检2结果": 枚举值, // 仅允许：'是'（存在客服诱导）或'否'（无诱导行为）
@@ -79,14 +80,17 @@ sys_prompt = """
 """
 
 user_prompt_template = Template("""
-## 业务定义
+# 业务定义
 $business_definition
 
-## 输入数据
-- **编号**: 0
-- **号码**: $product_no
-- **客服文本**: $seat_text
-- **客户文本**: $user_text
+# 输入数据
+- **编号**：0
+## 通话记录1
+- **客服文本1**：$seat_text
+- **客户文本1**：$user_text
+## 通话记录2
+- **客服文本2**：$seat_text_2
+- **客户文本2**：$user_text_2
 
 ---------------
 答案：
