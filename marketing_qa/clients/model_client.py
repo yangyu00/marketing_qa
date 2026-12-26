@@ -24,7 +24,7 @@ class ModelClient:
         self._config = config
         self._session = None
         # 唯一限流点：常驻由 cli 注入跨进程 token 配额（请求级），
-        # 未注入时回落进程内信号量；不再叠加「分块级配额 + 请求级信号量」两层口径。
+        # 未注入时回落进程内信号量
         self._quota = quota if quota is not None else asyncio.Semaphore(
             max(1, int(config["MODEL_CONCURRENCY"])))
 

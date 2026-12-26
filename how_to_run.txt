@@ -80,7 +80,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     cleanup         python3 -m marketing_qa --cleanup-only 保留期清理
     alert           python3 scripts/alert_status.py 按状态文件告警（供编排层周期调用）
     test            python3 -m unittest discover -s tests -v 离线回归
-    shell           进入 /bin/sh（仅标准 Dockerfile 镜像有 shell）
+    shell           进入 /bin/sh
     logs            跟踪常驻容器日志（docker logs -f，不停容器）
     stop（或 rm）   归档日志后停止并删除常驻容器（释放容器名）
     help            显示 usage()
@@ -141,9 +141,9 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     触发整容器重启）。
   * 状态文件 output/.batch.<线>.status 记录 phase / heartbeat_at / last_result /
     last_error / consecutive_failures；常驻批次失败不退出进程，编排层按此告警。
-  * 启动与监督重启后，启动补跑检测最近窗口产物缺失会按漏掉窗口的触发时刻自动
-    补跑一次（日/月线通用，MQ_CATCH_UP_ON_START 可关）；回传阶段失败时主产物已
-    落正式名，不重做生成，用 --once --spec 4 定点重传。
+  * 启动时启动补跑检测最近窗口产物缺失会按漏掉窗口的触发时刻自动补跑一次
+    （日/月线通用，MQ_CATCH_UP_ON_START 可关，进程内每线最多一次）；监督重启后不重复补跑。
+    回传阶段失败时主产物已落正式名，不重做生成，用 --once --spec 4 定点重传。
   * 自检与排障命令：
       ./run.sh check                     # 配置摘要（不创建目录、不连外部服务）
       ./run.sh test                      # 全离线 unittest 套件

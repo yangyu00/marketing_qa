@@ -94,8 +94,8 @@ ERROR 明细，由重分析收尾守卫按空结果比例判定是否属于模�
 远端输入文件 `F09243{YYYYMMDD}000000.AVL` 由上游生成并放到 `MQ_REMOTE_INPUT_DIR`，
 获取渠道 / 责任人占位为 `<上游数据提供方>`；仓库只提供 `io_samples/` 对照样例，
 不提供生产取值。`sftp_get` 在轮询耗尽后抛 `SftpFetchError`，批次转 `BatchFailedError`；
-常驻模式由 `_supervise_profile` 记录失败并只重启该业务线、不退出进程；重启后的
-`_catch_up_if_missed` 检测到产物缺失会按漏掉窗口的触发时刻自动补跑一次。
+常驻模式由 `_supervise_profile` 记录失败并只重启该业务线、不退出进程；`_catch_up_if_missed`
+在 `run_scheduled` 启动时调用，进程内每条业务线最多补跑一次，监督重启后不重复补跑。
 `--once` 补跑以退出码 3 结束。属外部依赖。
 
 ---
@@ -253,7 +253,7 @@ SFTP 连接超时（连接 / banner / 认证 30s、信道 60s）是 `clients/sft
 |---|---|
 | 上游晚到吃满整天 | `runtime/budget.py` 把批次上限压在两次唤起间隔内，取数窗口最多占周期 1/3；到点未就绪抛 `SftpFetchError`，留足阶段 2~4 的时间 |
 | 批次重叠 / 重复回传 | 进程内 `asyncio.Lock` + `output/.batch.<线>.lock` fcntl 排他；冲突时补跑拒绝执行、常驻跳过本次调度并写入失败状态 |
-| 崩溃 / 漏跑 | `_catch_up_if_missed` 在启动与监督重启后检测最近窗口，用漏掉窗口的触发时刻补跑一次（`MQ_CATCH_UP_ON_START` 可关），不引入 last_run 状态机 |
+| 崩溃 / 漏跑 | `_catch_up_if_missed` 在启动时检测最近窗口，用漏掉窗口的触发时刻补跑一次（`MQ_CATCH_UP_ON_START` 可关），进程内每线最多一次，监督重启后不重复补跑，不引入 last_run 状态机 |
 | 批次失败但进程存活 | 结果写 `.batch.<线>.status`；编排层周期调用 `./run.sh alert`，连续失败即告警并建议补跑 |
 | 超时取消留下未关闭连接 | `_run_scheduler` 以 `asyncio.shield` 保证 `aclose()` 跑完，配合 `MQ_CANCEL_GRACE_SECONDS` 收尾窗口，常驻进程不累积 aiohttp 会话 |
 | 空闲心跳日志噪声 | 只有「本应到点的最后一片睡完仍未到目标时刻」才告警，普通心跳分片静默，真正的时钟跳变信号不被淹没 |
