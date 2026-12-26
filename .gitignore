@@ -1,10 +1,15 @@
 .idea/
 .vscode/
 *.iml
+.env
+.env.*
+!.env.example
+!.env.full.example
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.ruff_cache/
 inbox/
 output/
 *.log

@@ -26,17 +26,46 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Mapping, Optional
 
-from .defaults import PLATFORM_SETTING_DEFAULTS
 from marketing_qa.profiles import DEFAULT_PROFILE, PROFILE_NAMES, get_profile
+
+from .defaults import PLATFORM_SETTING_DEFAULTS
+
+# config/settings.py → config/ → marketing_qa/ → 项目根（pyproject.toml 所在层）
+_PACKAGE_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 def _resolve_project_root() -> Path:
-    """项目根唯一解析点：显式 MQ_PROJECT_ROOT 优先，否则回落到启动时工作目录。"""
+    """项目根唯一解析点：显式 MQ_PROJECT_ROOT > 含 pyproject.toml 的包根 > cwd。
+
+    包根优先于 cwd：从外部目录启动或安装到 site-packages 后，.env / inbox /
+    output 仍落在同一份项目布局里；仅当源码不在标准布局时才回落 cwd。
+    MQ_PROJECT_ROOT 在模块导入时求值，早于 apply_env_file()，仍只能来自进程环境。
+    """
     raw = (os.environ.get("MQ_PROJECT_ROOT") or "").strip()
-    return Path(raw).expanduser().resolve() if raw else Path.cwd()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    if (_PACKAGE_ROOT / "pyproject.toml").is_file():
+        return _PACKAGE_ROOT
+    return Path.cwd()
 
 
 PROJECT_ROOT = _resolve_project_root()
+
+
+def resolve_local_dir(env: Mapping[str, str], key: str,
+                      base: Path | None = None) -> Path:
+    """平台级本地目录唯一解析点：绝对路径直用，相对路径按项目根拼接。
+
+    写入侧（Settings.from_env）与可观测侧（runtime.status.configured_status_dirs）
+    共用本函数，不再各写一份拼接规则；显式 base 用于自检/告警脚本指定临时根目录。
+    """
+    root = base if base is not None else PROJECT_ROOT
+    fallback = root / ("inbox" if key == "MQ_LOCAL_INPUT_DIR" else "output")
+    raw = (env.get(key) or "").strip()
+    if not raw:
+        return fallback
+    path = Path(raw)
+    return path if path.is_absolute() else root / path
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +225,6 @@ class Settings:
             "RETRY_TIMES": self.retry_times,
             "UPLOAD_RETRY_TIMES": self.upload_retry_times,
             "UPLOAD_INTERVAL_SECONDS": self.upload_interval_seconds,
-            "MODEL_CONCURRENCY": self.model_concurrency,
             "INPUT_COLUMN_COUNT": profile.input_column_count,
             "OUTPUT_COLUMN_COUNT": profile.output_column_count,
             "INPUT_PATH": str(self.input_path(trigger_time)),
@@ -238,7 +266,8 @@ class Settings:
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None,
-                 profile: Optional[str] = None) -> "Settings":
+                 profile: Optional[str] = None,
+                 project_root: Optional[Path] = None) -> "Settings":
         """构造单条业务线的配置实例。
 
         合并顺序：平台公共默认 → 业务线差异补丁 → 平台级同名环境变量覆盖。
@@ -246,7 +275,6 @@ class Settings:
         会拒绝 env 中的同名键。凭据等平台级配置始终来自同一份 env。
         """
         e = env if env is not None else os.environ
-        reject_contract_overrides(e)
         # 业务线由 resolve_profiles() 决定并显式下传，不设单数 MQ_PROFILE 回落，
         # 避免与复数的 MQ_PROFILES 启用集合产生两套口径。
         profile_name = (profile or "").strip() or _SETTINGS_DEFAULTS["profile"]
@@ -254,9 +282,10 @@ class Settings:
             profile_obj = get_profile(profile_name)
         except ValueError as exc:
             raise ConfigurationError(str(exc)) from exc
+        reject_contract_overrides(e, profiles=(profile_name,))
         defaults = {**_SETTINGS_DEFAULTS, **PLATFORM_SETTING_DEFAULTS,
                     **profile_obj.setting_defaults}
-        contract = contract_fields()
+        contract = contract_fields((profile_name,))
 
         def resolve(spec, fallback, prefix=""):
             value = defaults.get(f"{prefix}{spec.attr}", fallback) if prefix else defaults[spec.attr]
@@ -276,10 +305,10 @@ class Settings:
 
         # 以下四项不走 _EnvSpec 声明表；契约键取合并值，两个本地目录属平台级键
         values["type_ids"] = defaults["type_ids"]
-        values["local_input_dir"] = _resolve_dir(
-            e, "MQ_LOCAL_INPUT_DIR", defaults["local_input_dir"])
-        values["local_output_dir"] = _resolve_dir(
-            e, "MQ_LOCAL_OUTPUT_DIR", defaults["local_output_dir"])
+        values["local_input_dir"] = resolve_local_dir(
+            e, "MQ_LOCAL_INPUT_DIR", base=project_root)
+        values["local_output_dir"] = resolve_local_dir(
+            e, "MQ_LOCAL_OUTPUT_DIR", base=project_root)
         values["update_day_of_month"] = defaults["update_day_of_month"]
 
         values["sftp"] = SftpSettings(**sftp_values)
@@ -428,19 +457,26 @@ _KEY_BY_ATTR.update({f"model_{spec.attr}": spec.key for spec in _MODEL_FIELDS})
 _KEY_BY_ATTR.update(_EXTRA_ENV_KEYS)
 
 
-@lru_cache(maxsize=1)
-def contract_fields() -> frozenset:
-    """业务线契约键全集（供 from_env、覆盖拒绝校验与文档自检复用）。"""
+@lru_cache(maxsize=None)
+def contract_fields(profiles: tuple[str, ...] | None = None) -> frozenset:
+    """业务线契约键集合（供 from_env、覆盖拒绝校验与文档自检复用）。
+
+    profiles=None 表示全部注册业务线（文档自检口径）；传入启用集合时只合并这些
+    线的差异补丁，避免新增业务线的补丁键被提升为所有线共同的契约键。
+    """
     keys = set(_PROFILE_RESERVED_FIELDS)
-    for name in PROFILE_NAMES:
+    for name in (PROFILE_NAMES if profiles is None else profiles):
         keys.update(get_profile(name).setting_defaults)
     return frozenset(keys)
 
 
-def reject_contract_overrides(env: Mapping[str, str]) -> None:
-    """契约键出现在 env 中即报配置错，不静默忽略。"""
+def reject_contract_overrides(env: Mapping[str, str],
+                             profiles=None) -> None:
+    """契约键出现在 env 中即报配置错，不静默忽略；只按启用业务线判定。"""
+    names = tuple(resolve_profiles(env)) if profiles is None else tuple(profiles)
+    contract = contract_fields(names)
     illegal = sorted(key for attr, key in _KEY_BY_ATTR.items()
-                     if attr in contract_fields() and (env.get(key) or "").strip())
+                     if attr in contract and (env.get(key) or "").strip())
     if illegal:
         raise ConfigurationError(
             "业务线契约键不允许通过环境变量覆盖（请在 "
@@ -463,7 +499,9 @@ _SETTINGS_DEFAULTS = _field_defaults(Settings)
 _MODEL_DEFAULTS = _field_defaults(ModelSettings)
 _SFTP_DEFAULTS = _field_defaults(SftpSettings)
 
-_TRUE_VALUES = {"1", "true", "yes", "on"}
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+_BOOL_VALUES = _TRUE_VALUES | _FALSE_VALUES
 
 
 def resolve_profiles(env: Optional[Mapping[str, str]] = None) -> tuple[str, ...]:
@@ -497,13 +535,10 @@ def _read_env(env: Mapping[str, str], spec: _EnvSpec, default: object) -> object
     if spec.kind == "float":
         return float(raw)
     if spec.kind == "bool":
-        return raw.strip().lower() in _TRUE_VALUES
+        value = raw.strip().lower()
+        if value not in _BOOL_VALUES:
+            raise ConfigurationError(
+                f"{spec.key} 非法布尔值 {raw!r}，可选："
+                f"{', '.join(sorted(_BOOL_VALUES))}")
+        return value in _TRUE_VALUES
     raise ConfigurationError(f"未知的环境变量类型: {spec.kind}")
-
-
-def _resolve_dir(env: Mapping[str, str], key: str, default: Path) -> Path:
-    raw = env.get(key, "")
-    if not raw.strip():
-        return default
-    path = Path(raw.strip())
-    return path if path.is_absolute() else PROJECT_ROOT / path

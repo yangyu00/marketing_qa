@@ -1,19 +1,24 @@
 """原子写、原子下载与批次取消判定：输入输出两侧对称，避免留下能被误判为完整的残缺文件。
 
-临时文件名带 PID，文件名以 ``.part`` 结尾，保留期清理的活跃残留保护规则生效。
-远端回传同样使用带 PID 的 ``.part`` + rename（见 clients/sftp_client.py::upload）。
+临时文件名带 PID 与递增序号，文件名以 ``.part`` 结尾，保留期清理的活跃残留
+保护规则生效；序号与远端回传侧同口径（见 clients/sftp_client.py::upload），
+避免超时残留的同步下载线程与新一轮重试写同一个半成品。
 本模块位于 ``common`` 层，供 ``pipeline`` 与 ``runtime`` 共同向下依赖。
 """
 
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
+
+# 同进程多次重试不得复用同一个 .part 名（否则上次超时残留的同步写会被误覆盖）
+_PART_ATTEMPTS = itertools.count()
 
 
 def part_path(path) -> str:
-    """当前进程专属的半成品路径。"""
-    return f"{path}.{os.getpid()}.part"
+    """当前进程专属且每次调用唯一的半成品路径（PID + 序号）。"""
+    return f"{path}.{os.getpid()}.{next(_PART_ATTEMPTS)}.part"
 
 
 def is_cancelled(config) -> bool:

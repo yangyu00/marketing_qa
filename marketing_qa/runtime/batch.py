@@ -79,7 +79,9 @@ def task_pipeline(settings, trigger_time: datetime,
                   fetch_deadline: datetime | None = None):
     """构造四步流水线；按业务线取请求级配额，注入取消事件与取数截止时间。"""
     cfg = settings.transport_config(trigger_time)
-    cfg["MODEL_CLIENT"] = make_model_api(cfg, model_quota.quota_for(settings.profile))
+    cfg["MODEL_CLIENT"] = make_model_api(
+        cfg, model_quota.quota_for(settings.profile),
+        concurrency=settings.model_concurrency)
     if cancel_event is not None:
         cfg["CANCEL_EVENT"] = cancel_event
     if fetch_deadline is not None:

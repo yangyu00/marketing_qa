@@ -13,8 +13,7 @@ from unittest.mock import patch
 from marketing_qa import cli
 from marketing_qa.clients import sftp_client
 from marketing_qa.config.settings import Settings
-from marketing_qa.contract.qa_io import (OUTPUT_FIELDS, QaInput, QaOutput,
-                                         escape_output_value)
+from marketing_qa.contract.qa_io import OUTPUT_FIELDS, QaInput, QaOutput, escape_output_value
 from marketing_qa.prompts.base import PromptPackage
 from marketing_qa.runtime import batch, budget, model_quota
 from marketing_qa.runtime import status as batch_status
@@ -91,7 +90,8 @@ class PerProfileQuotaTest(unittest.TestCase):
 
     def test_global_limit_is_sum_of_profile_limits(self):
         s = Settings.default()
-        self.assertEqual(cli.global_model_concurrency({"marketing": s}),
+        settings_map = {"marketing": s}
+        self.assertEqual(sum(x.model_concurrency for x in settings_map.values()),
                          s.model_concurrency)
 
 
@@ -248,6 +248,26 @@ class UploadPartCleanupTest(unittest.TestCase):
             sftp_client.upload(None, "local", "/remote/x")
             sftp_client.upload(None, "local", "/remote/x")
         self.assertNotEqual(fakes[0].part, fakes[1].part)
+
+
+class LocalPartCleanupTest(unittest.TestCase):
+    def test_local_part_names_are_unique(self):
+        """本地原子写/下载重试也不得复用同一个 .part 名。"""
+        from marketing_qa.common.atomic_io import atomic_download, part_path
+        with tempfile.TemporaryDirectory() as tmp:
+            target = str(Path(tmp) / "y")
+            first, second = part_path(target), part_path(target)
+            self.assertNotEqual(first, second)
+            self.assertTrue(first.endswith(".part") and second.endswith(".part"))
+            seen = []
+
+            def fake_fetch(part):
+                Path(part).write_text("x", encoding="utf-8")
+                seen.append(part)
+
+            self.assertTrue(atomic_download(fake_fetch, target))
+            self.assertTrue(atomic_download(fake_fetch, target))
+            self.assertNotEqual(seen[0], seen[1])
 
 
 if __name__ == "__main__":

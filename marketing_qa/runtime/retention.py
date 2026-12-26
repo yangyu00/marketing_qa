@@ -106,10 +106,12 @@ def cleanup_many(settings_list, now: datetime | None = None,
                 candidates.append(path)
 
     candidates = list(dict.fromkeys(candidates))
-    cutoff = (now - timedelta(days=settings_list[0].retention_days)).strftime("%Y%m%d")
+    cutoff_desc = ", ".join(
+        f"{s.profile}={(now - timedelta(days=s.retention_days)).strftime('%Y%m%d')}"
+        for s in settings_list)
     if dry_run:
-        logger.info("保留期清理（dry-run，%d 条命名契约，一次扫描）：%d 个候选文件，截止日期 %s",
-                    len({s.profile for s in settings_list}), len(candidates), cutoff)
+        logger.info("保留期清理（dry-run，%d 条命名契约，一次扫描）：%d 个候选文件，各线截止日期 %s",
+                    len({s.profile for s in settings_list}), len(candidates), cutoff_desc)
         return {"removed": [], "candidates": [str(p) for p in candidates], "dry_run": True}
 
     removed: list[str] = []
@@ -119,6 +121,6 @@ def cleanup_many(settings_list, now: datetime | None = None,
             removed.append(str(path))
         except OSError as exc:
             logger.warning("清理失败 %s: %s", path, exc)
-    logger.info("保留期清理完成（%d 条命名契约，一次扫描）：删除 %d 个文件，截止日期 %s",
-                len({s.profile for s in settings_list}), len(removed), cutoff)
+    logger.info("保留期清理完成（%d 条命名契约，一次扫描）：删除 %d 个文件，各线截止日期 %s",
+                len({s.profile for s in settings_list}), len(removed), cutoff_desc)
     return {"removed": removed, "candidates": [str(p) for p in candidates], "dry_run": False}

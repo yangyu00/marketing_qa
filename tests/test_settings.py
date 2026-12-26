@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import unittest
-
-from marketing_qa.config import settings as cfg
 from datetime import datetime
 
+from marketing_qa.config import settings as cfg
 from marketing_qa.config.settings import ConfigurationError, Settings, resolve_profiles
 from marketing_qa.contract.qa_io import OUTPUT_FIELDS
 
@@ -63,7 +62,7 @@ class SettingsTest(unittest.TestCase):
             "trigger_time", "PROFILE", "PROMPT_REGISTRY", "PROMPT_KEY", "TYPE_IDS",
             "BATCH_SIZE", "RETRY_ROUNDS", "RETRY_INTERVAL_SECONDS",
             "INTERVAL_SECONDS", "RETRY_TIMES", "UPLOAD_RETRY_TIMES",
-            "UPLOAD_INTERVAL_SECONDS", "MODEL_CONCURRENCY", "INPUT_COLUMN_COUNT",
+            "UPLOAD_INTERVAL_SECONDS", "INPUT_COLUMN_COUNT",
             "OUTPUT_COLUMN_COUNT", "INPUT_PATH", "OUTPUT_PATH", "ERROR_PATH",
             "ERROR_BAK_PATH", "SKIP_PATH", "REMOTE_INPUT_PATH", "REMOTE_OUTPUT_PATH",
             "SFTP_HOSTNAME", "SFTP_PORT", "SFTP_USERNAME", "SFTP_PASSWORD",
@@ -74,6 +73,28 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(conf["INPUT_COLUMN_COUNT"], 38)
         self.assertEqual(conf["OUTPUT_COLUMN_COUNT"], len(OUTPUT_FIELDS))
         self.assertEqual(len(conf["TYPE_IDS"]), 9)
+
+    def test_project_root_is_package_parent(self):
+        """包根必须落在 pyproject.toml 所在层，避免少算一层后静默回落到 cwd。"""
+        self.assertTrue((cfg._PACKAGE_ROOT / "pyproject.toml").is_file())
+        self.assertTrue((cfg.PROJECT_ROOT / "pyproject.toml").is_file()
+                        or (cfg.PROJECT_ROOT / "marketing_qa" / "__init__.py").is_file())
+        self.assertEqual(cfg.resolve_local_dir({}, "MQ_LOCAL_OUTPUT_DIR"),
+                         cfg.PROJECT_ROOT / "output")
+        self.assertEqual(cfg.resolve_local_dir(
+            {"MQ_LOCAL_OUTPUT_DIR": "custom"}, "MQ_LOCAL_OUTPUT_DIR",
+            base=cfg._PACKAGE_ROOT / "tmp"), cfg._PACKAGE_ROOT / "tmp" / "custom")
+
+    def test_bool_env_values_are_strict(self):
+        """拼错的开关必须报配置错，不能静默变成 False 后真删文件 / 关掉补跑。"""
+        s = Settings.from_env({"MQ_RETENTION_DRY_RUN": "false",
+                               "MQ_CATCH_UP_ON_START": "off"})
+        self.assertFalse(s.retention_dry_run)
+        self.assertFalse(s.catch_up_on_start)
+        self.assertTrue(Settings.from_env({"MQ_CATCH_UP_ON_START": "yes"}).catch_up_on_start)
+        for bad in ("tru", "flase", "maybe", "2"):
+            with self.subTest(bad=bad), self.assertRaises(ConfigurationError):
+                Settings.from_env({"MQ_RETENTION_DRY_RUN": bad})
 
     def test_trigger_time_and_cycle(self):
         s = Settings.default()

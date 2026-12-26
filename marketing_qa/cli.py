@@ -24,11 +24,9 @@ from pathlib import Path
 from .clients.sftp_client import SftpConnectionError
 from .config.env import apply_env_file
 from .config.settings import ConfigurationError, Settings, resolve_profiles
-from .runtime import batch
-from .runtime import model_quota
+from .runtime import batch, model_quota
 from .runtime import status as batch_status
-from .runtime.budget import (batch_budget, compute_batch_budget,
-                             compute_upload_reserve, fetch_budget)
+from .runtime.budget import batch_budget, compute_batch_budget, compute_upload_reserve, fetch_budget
 from .runtime.logging_conf import configure_logging
 from .runtime.retention import TMP_MAX_AGE_SECONDS, cleanup, cleanup_many
 from .runtime.scheduler import schedule_at
@@ -41,16 +39,6 @@ SUPERVISOR_RESET_SECONDS = 3600
 CATCH_UP_MAX_LATE_SECONDS = 3 * 24 * 3600
 
 _CATCH_UP_ATTEMPTED: set[str] = set()
-
-_lock_for = batch.schedule_lock
-_acquire_batch_lock = batch.acquire_batch_lock
-_run_scheduler = batch.run_scheduler
-_task_pipeline = batch.task_pipeline
-
-
-def global_model_concurrency(settings_map: dict[str, Settings]) -> int:
-    """各业务线配额之和；配额按线独立。"""
-    return sum(s.model_concurrency for s in settings_map.values())
 
 
 def parse_args(argv: list | None = None) -> argparse.Namespace:
@@ -217,11 +205,20 @@ async def run_all_scheduled(settings_map: dict[str, Settings]) -> None:
 
 async def run(settings_map: dict[str, Settings], args: argparse.Namespace) -> None:
     model_quota.set_quotas({
-        name: model_quota.build(settings.local_output_dir,
-                                settings.model_concurrency, name=name)
+        name: model_quota.build(
+            settings.local_output_dir, settings.model_concurrency, name=name,
+            acquire_timeout=settings.model.timeout_seconds
+            * max(1, settings.model.max_retries))
         for name, settings in settings_map.items()
     })
     if args.check:
+        from .config.settings import PROJECT_ROOT
+        if not ((PROJECT_ROOT / "pyproject.toml").is_file()
+                or (PROJECT_ROOT / "marketing_qa" / "__init__.py").is_file()):
+            raise ConfigurationError(
+                f"项目根 {PROJECT_ROOT} 下未找到 pyproject.toml 或 marketing_qa/ 包，"
+                "请显式设置 MQ_PROJECT_ROOT 指向项目根")
+        logger.info("项目根自检通过：%s", PROJECT_ROOT)
         targets = [settings_map[args.profile]] if args.profile else list(settings_map.values())
         now = datetime.now()
         for settings in targets:

@@ -26,11 +26,11 @@ def tsv_line(values) -> str:
     return "\t".join(str(value) for value in values) + "\n"
 
 
-async def batch_query(config, client, sys_contents, user_contents) -> list:
+async def batch_query(client, sys_contents, user_contents) -> list:
     """块内并发发起；并发上限由 ModelClient 在**每次请求**粒度取配额。
 
     配额不再按整块占用，避免「块数 × 块内请求数」把跨进程总闸放大成
-    ``MODEL_CONCURRENCY × BATCH_SIZE``。config 保留在签名里供调用方统一传参。
+    ``MODEL_CONCURRENCY × BATCH_SIZE``。
     """
     return await async_llm_batch_queries(client, sys_contents, user_contents)
 
@@ -89,7 +89,7 @@ async def iter_row_results(config, client, source_path, expected_columns, *, err
             yield RowResult(raw, None, "skip")
         if not sys_contents:
             continue
-        llm_results = await batch_query(config, client, sys_contents, user_contents)
+        llm_results = await batch_query(client, sys_contents, user_contents)
         if len(llm_results) != len(outputs):
             raise error_cls(
                 f"模型返回条数不符: 期望 {len(outputs)}，实际 {len(llm_results)}")

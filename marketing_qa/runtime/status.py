@@ -139,31 +139,27 @@ def record_result(settings, result: str, error: BaseException | str | None = Non
 
 
 # ---- 编排侧共用口径：目录解析与告警判定只在此定义一次 ----
-_PATH_ENV_KEYS = ("MQ_PROFILES", "MQ_LOCAL_INPUT_DIR", "MQ_LOCAL_OUTPUT_DIR")
+_PATH_ENV_KEYS = ("MQ_PROFILES", "MQ_LOCAL_OUTPUT_DIR")
 
 
 def configured_status_dirs(root: Path | None = None) -> list[Path]:
     """状态目录唯一解析点，供 HEALTHCHECK 与 scripts/alert_status.py 共用。
 
-    合并 .env 与进程环境中的路径键；显式 root 时以 root 为基准解析
-    ``MQ_LOCAL_OUTPUT_DIR``（未配置回落 ``<root>/output``），否则逐业务线构造
-    Settings 取 local_output_dir，避免另猜一份路径与写入侧分叉。
+    合并 .env 与进程环境中的路径键，显式 root 优先；目录拼接直接复用
+    ``config.settings.resolve_local_dir``（与写入侧同一份规则），不再为 root
+    分支另写一份，也不必为取一个目录构造整套 Settings。
     """
     from marketing_qa.config.env import env_file_path, parse_env_file
-    from marketing_qa.config.settings import Settings, resolve_profiles
+    from marketing_qa.config.settings import PROJECT_ROOT, resolve_local_dir, resolve_profiles
 
     env = {key: value for key, value in parse_env_file(env_file_path()).items()
            if key in _PATH_ENV_KEYS}
     env.update({key: value for key, value in os.environ.items()
                 if key in _PATH_ENV_KEYS})
-    if root is not None:
-        root = Path(root)
-        raw = (env.get("MQ_LOCAL_OUTPUT_DIR") or "").strip()
-        out = Path(raw) if raw and Path(raw).is_absolute() else root / (raw or "output")
-        return [out]
+    base = Path(root) if root is not None else PROJECT_ROOT
     return list(dict.fromkeys(
-        Settings.from_env(env, profile=name).local_output_dir
-        for name in resolve_profiles(env)))
+        resolve_local_dir(env, "MQ_LOCAL_OUTPUT_DIR", base=base)
+        for _ in resolve_profiles(env)))
 
 
 def collect_statuses(root: Path | None = None) -> list[Path]:

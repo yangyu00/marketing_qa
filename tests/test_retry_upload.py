@@ -9,7 +9,8 @@ from datetime import datetime
 from unittest.mock import patch
 
 from marketing_qa.clients import sftp_client
-from marketing_qa.pipeline import fetch, upload as upload_mod
+from marketing_qa.pipeline import fetch
+from marketing_qa.pipeline import upload as upload_mod
 from marketing_qa.pipeline.upload import SftpUploadError
 from marketing_qa.runtime.scheduler import BatchFailedError
 
@@ -90,7 +91,8 @@ class FetchClockTest(unittest.TestCase):
             FakeDatetime(2026, 12, 25, 18, 0, 1),
             FakeDatetime(2026, 12, 25, 18, 0, 1),
         ]
-        with patch.object(fetch, "datetime", FakeDatetime), \
+        from marketing_qa.common import wallclock
+        with patch.object(wallclock, "datetime", FakeDatetime), \
              patch.object(fetch.asyncio, "sleep", fake_sleep):
             asyncio.run(fetch._wait_until_wall_clock(
                 datetime(2026, 12, 25, 18, 0, 0), None))

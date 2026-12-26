@@ -13,8 +13,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from marketing_qa.config.settings import Settings
-from marketing_qa.runtime import healthcheck, lock, model_quota
-from marketing_qa.runtime import retention, status as batch_status
+from marketing_qa.runtime import healthcheck, lock, model_quota, retention
+from marketing_qa.runtime import status as batch_status
 from marketing_qa.runtime.logging_conf import configure_logging
 from marketing_qa.runtime.scheduler import BatchFailedError, SequentialTaskScheduler
 
@@ -57,9 +57,10 @@ class SchedulerHeartbeatTest(unittest.TestCase):
         return None
 
     def _run_wait(self, timeline):
+        from marketing_qa.common import wallclock
         from marketing_qa.runtime import scheduler as sched
         self.FakeDatetime.seq = list(timeline)
-        with patch.object(sched, "datetime", self.FakeDatetime), \
+        with patch.object(wallclock, "datetime", self.FakeDatetime), \
              patch.object(sched.asyncio, "sleep", self._fake_sleep), \
              patch.object(sched.logger, "warning") as warn:
             asyncio.run(sched._wait_with_heartbeat(
@@ -104,7 +105,7 @@ class ModelQuotaInjectionTest(unittest.TestCase):
 
         with patch.object(_batch_process, "async_llm_batch_queries", fake):
             got = asyncio.run(_batch_process.batch_query(
-                {"BATCH_QUOTA": object()}, None, ["s1", "s2"], ["u1", "u2"]))
+                None, ["s1", "s2"], ["u1", "u2"]))
         self.assertEqual(got, ["", ""])
 
 

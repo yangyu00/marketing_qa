@@ -6,8 +6,12 @@
 
 from __future__ import annotations
 
-from marketing_qa.clients.sftp_client import (AUTH_TIMEOUT, BANNER_TIMEOUT,
-                                              CHANNEL_TIMEOUT, CONNECT_TIMEOUT)
+from marketing_qa.clients.sftp_client import (
+    AUTH_TIMEOUT,
+    BANNER_TIMEOUT,
+    CHANNEL_TIMEOUT,
+    CONNECT_TIMEOUT,
+)
 
 FINISH_MARGIN_SECONDS = 300
 SFTP_ATTEMPT_IO_OVERHEAD = (CONNECT_TIMEOUT + BANNER_TIMEOUT

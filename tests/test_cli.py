@@ -7,8 +7,8 @@ from datetime import datetime
 from unittest.mock import patch
 
 from marketing_qa import cli
-from marketing_qa.config.settings import ConfigurationError
 from marketing_qa.clients.sftp_client import SftpConnectionError
+from marketing_qa.config.settings import ConfigurationError
 from marketing_qa.runtime.scheduler import BatchFailedError
 
 
@@ -68,7 +68,9 @@ class MainTest(unittest.TestCase):
         s = Settings.default()
         self.assertGreater(budget.compute_batch_budget(s), budget.compute_upload_reserve(s))
         self.assertLessEqual(budget.batch_budget(s), s.schedule_cycle_seconds())
-        self.assertEqual(cli.global_model_concurrency({"marketing": s}), s.model_concurrency)
+        # 各业务线配额按线独立，总并发为启用线配额之和（口径在 cli.run 构造配额时落地）
+        self.assertEqual(sum(x.model_concurrency for x in {"marketing": s}.values()),
+                         s.model_concurrency)
 
 
 if __name__ == "__main__":

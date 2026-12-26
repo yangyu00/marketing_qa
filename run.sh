@@ -21,6 +21,8 @@ DOCKER_LOG_MAX_FILE="${DOCKER_LOG_MAX_FILE:-3}"
 RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 PULL_POLICY="${PULL_POLICY:-never}"   # 只用本地已 load 的引用，不回源 registry
 STARTUP_CHECK_SECONDS="${STARTUP_CHECK_SECONDS:-3}"
+# 镜像 tag 不绑定源码版本，归档日志固定带上源码 commit 以便排障/回滚
+SOURCE_REVISION="${SOURCE_REVISION:-$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 
 if ! [[ "$STARTUP_CHECK_SECONDS" =~ ^[0-9]+$ ]]; then
     echo "错误: STARTUP_CHECK_SECONDS 只能是非负整数，当前值 '$STARTUP_CHECK_SECONDS'" >&2
@@ -49,7 +51,9 @@ archive_logs() {
         return 0
     }
     {
-        printf '\n===== %s  container=%s =====\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$ACTIVE_CONTAINER_NAME"
+        printf '\n===== %s  container=%s image=%s commit=%s =====\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S %z')" "$ACTIVE_CONTAINER_NAME" \
+            "$IMAGE" "$SOURCE_REVISION"
         docker logs --timestamps "$ACTIVE_CONTAINER_NAME" 2>&1 || true
     } >> "$LOG_FILE" || echo "警告: 日志归档写入失败: $LOG_FILE" >&2
     trim_run_log
@@ -130,6 +134,7 @@ usage() {
   DOCKER_LOG_MAX_FILE=3         容器日志保留份数
   MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD=0   HEALTHCHECK 连续失败阈值（0=默认关闭）
   MARKETING_QA_ENV_FILE=...            自定义 .env 路径（注入 -e，CLI 与 HEALTHCHECK 同源）
+  SOURCE_REVISION=...                  覆盖归档日志里的源码 commit（默认 git rev-parse --short HEAD）
 
 .env 凭据: MQ_* 由应用 config/env.py 读取；镜像内不含任何凭据值。
   自定义 .env 路径请用 MARKETING_QA_ENV_FILE 指定（run.sh 注入 -e 供 HEALTHCHECK 读到）；
@@ -228,6 +233,11 @@ DOCKER_ARGS=(
     -e "TZ=${TZ_VALUE}"
     --pull "$PULL_POLICY"
 )
+# 镜像级 HEALTHCHECK 只适用于常驻容器；一次性/交互模式 PID 1 不是 marketing_qa，
+# 不禁用会在长任务里被误判为 unhealthy
+case "$MODE" in
+    once|check|cli|exec|cleanup|alert|test|shell) DOCKER_ARGS+=(--no-healthcheck) ;;
+esac
 if [[ "$SECCOMP_OPT" != "0" ]]; then
     DOCKER_ARGS+=(--security-opt "seccomp=${SECCOMP_OPT}")
 fi
@@ -261,6 +271,7 @@ fi
 echo "模式 : $MODE"
 echo "容器 : $ACTIVE_CONTAINER_NAME"
 echo "镜像 : $IMAGE (--pull=$PULL_POLICY，规范化引用名)"
+echo "源码 : commit=$SOURCE_REVISION （已写入 $LOG_FILE 归档头；tag 不绑定源码版本）"
 echo "挂载 : $PROJECT_ROOT -> $WORKING_DIR （整个项目）"
 echo "用户 : ${HOST_UID}:${HOST_GID} （非 root，与当前终端一致）"
 if [[ "$SECCOMP_OPT" == "0" ]]; then

@@ -14,6 +14,7 @@ from datetime import datetime
 
 from marketing_qa.clients import sftp_client
 from marketing_qa.common.atomic_io import atomic_download, is_cancelled
+from marketing_qa.common.wallclock import wait_until_wall_clock
 
 logger = logging.getLogger(__name__)
 
@@ -27,19 +28,14 @@ def _input_ready(local_path: str) -> bool:
 
 
 async def _wait_until_wall_clock(target: datetime, deadline: datetime | None) -> None:
-    """等待触发时刻：每轮按 datetime.now() 重算剩余，天然覆盖时钟跳变 / 唤醒过早。"""
-    while True:
-        remaining = (target - datetime.now()).total_seconds()
-        if remaining <= 0:
-            return
-        step = min(remaining, (deadline - datetime.now()).total_seconds()) \
-            if deadline is not None else remaining
-        if step <= 0:
-            return
-        await asyncio.sleep(step)
-        if (target - datetime.now()).total_seconds() > 0:
-            logger.warning("时钟跳变或唤醒过早，继续等待至 %s",
-                           target.strftime("%Y-%m-%d %H:%M:%S"))
+    """等待触发时刻：分片复核与告警口径复用 common.wallclock。"""
+    def _warn(remaining: float) -> None:
+        logger.warning("时钟跳变或唤醒过早，继续等待至 %s",
+                       target.strftime("%Y-%m-%d %H:%M:%S"))
+
+    if not await wait_until_wall_clock(target, deadline=deadline, on_overslept=_warn):
+        logger.info("等待触发时刻被批次截止时间截断: %s",
+                    deadline.strftime("%Y-%m-%d %H:%M:%S") if deadline else "")
 
 
 def _fetch_once(config, remote_path: str, local_path: str) -> None:

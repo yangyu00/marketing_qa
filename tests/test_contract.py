@@ -6,8 +6,7 @@ import unittest
 
 from marketing_qa.contract.json_payload import extract_qa_payload
 from marketing_qa.contract.normalize import normalize_null
-from marketing_qa.contract.qa_io import (MAX_RES_FIELDS, OUTPUT_FIELDS, QaInput,
-                                          QaOutput)
+from marketing_qa.contract.qa_io import MAX_RES_FIELDS, OUTPUT_FIELDS, QaInput, QaOutput
 
 FULL_JSON = ('{"res_1":1,"reason_1":"x","得分":100,"打分说明":"x",'
              '"质检1结果":"是","质检1说明":"x","质检2结果":"否","质检2说明":"x",'

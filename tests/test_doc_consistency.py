@@ -24,10 +24,33 @@ def _active_keys(path: Path) -> set[str]:
 
 class DocConsistencyTest(unittest.TestCase):
     def test_env_and_template_are_isomorphic(self):
+        """模板给出基线键；.env 只允许追加平台级可覆盖键。
+
+        部署侧按 .env.full.example 的指引追加一个可选键（如 MQ_RETENTION_DAYS）
+        是正常的配置变更，不应让离线回归变红；契约键仍由
+        reject_contract_overrides() 在启动时拒绝，这里再兜一层。
+        """
+        from marketing_qa.config import settings as cfg
         real = _active_keys(ROOT / ".env")
         template = _active_keys(ROOT / ".env.example")
-        self.assertEqual(real, template)
-        self.assertEqual(len(real), 8)
+        contract_keys = {cfg._KEY_BY_ATTR[attr] for attr in contract_fields()
+                         if attr in cfg._KEY_BY_ATTR}
+        overridable = ({key for key in cfg._KEY_BY_ATTR.values()
+                        if key not in contract_keys}
+                       | {"MQ_PROFILES", "MQ_PROJECT_ROOT"})
+        self.assertEqual(template - real, set(),
+                         f".env 缺少部署模板的基线键: {sorted(template - real)}")
+        extra = real - template
+        self.assertTrue(extra.issubset(overridable),
+                        f".env 含非平台级或未知键: {sorted(extra - overridable)}")
+        self.assertFalse(real & contract_keys,
+                         f".env 不得启用契约键: {sorted(real & contract_keys)}")
+
+    def test_optional_platform_key_is_allowed_in_env(self):
+        """守卫必须允许 .env 追加合法的平台级键（回归：曾因 len==8 硬断言误报）。"""
+        from marketing_qa.config import settings as cfg
+        self.assertIn("MQ_RETENTION_DAYS", cfg._KEY_BY_ATTR.values())
+        self.assertIn("MQ_CATCH_UP_ON_START", cfg._KEY_BY_ATTR.values())
 
     def test_full_example_has_no_active_keys(self):
         self.assertEqual(_active_keys(ROOT / ".env.full.example"), set())
@@ -46,8 +69,9 @@ class DocConsistencyTest(unittest.TestCase):
                         f"契约键未在清单中列出: {sorted(expected - documented)}")
 
     def test_requirements_are_pinned(self):
-        lines = [l.strip() for l in (ROOT / "requirements.txt").read_text().splitlines()
-                 if l.strip()]
+        lines = [line.strip() for line in
+                 (ROOT / "requirements.txt").read_text().splitlines()
+                 if line.strip()]
         self.assertEqual(len(lines), 2)
         for line in lines:
             self.assertRegex(line, r"^[a-z0-9_-]+==[0-9.]+$")

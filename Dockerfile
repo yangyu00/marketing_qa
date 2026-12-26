@@ -17,8 +17,10 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt \
     && rm -f /tmp/requirements.txt
 
 # ---- 源码层（在依赖层之后）----
-# .dockerignore 已排除 .env/.env.*（保留 .env.example）、IDE/VCS/缓存/本地产物。
-COPY . /app
+# 脱卷时只需 marketing_qa/ 包让 HEALTHCHECK 可启动；运行期 -v <项目根>:/app
+# 挂卷覆盖 /app，源码、脚本、文档、样例、测试与 .env 均由宿主机项目根提供，
+# 镜像不再冗余携带它们。.dockerignore 仍排除 .env/.env.*、IDE/VCS/缓存/本地产物。
+COPY marketing_qa/ /app/marketing_qa/
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

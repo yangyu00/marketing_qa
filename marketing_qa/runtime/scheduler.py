@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable, Optional
 
+from marketing_qa.common.wallclock import wait_until_wall_clock
+
 logger = logging.getLogger(__name__)
 
 
@@ -71,24 +73,22 @@ async def _wait_with_heartbeat(next_run: datetime, heartbeat: Callable,
                                interval: float) -> None:
     """等待期间按墙上钟分片复核，并周期性回调心跳。
 
-    「时钟跳变 / 唤醒过早」只在**本应到点的最后一片**睡完后仍未到目标时刻时
-    才告警；普通分片（step < remaining）是正常行为，不能每次心跳都打 WARNING，
-    否则按 60s 心跳每天会产生上千条噪声并淹没真正的时钟异常。
+    分片循环与「只有本应到点的最后一片才告警」的口径由 common.wallclock
+    统一承担（普通分片静默，避免按 60s 心跳每天产生上千条噪声）；本层只保留
+    心跳刷新与告警文案。
     """
-    while True:
-        remaining = (next_run - datetime.now()).total_seconds()
-        if remaining <= 0:
-            return
-        step = min(remaining, interval)
-        final_slice = step >= remaining
-        await asyncio.sleep(step)
+    async def _beat() -> None:
         try:
             await asyncio.to_thread(heartbeat)
         except Exception as exc:
             logger.warning("调度空闲心跳刷新失败（不影响调度）: %s", exc)
-        if final_slice and (next_run - datetime.now()).total_seconds() > 0:
-            logger.warning("时钟跳变或唤醒过早，继续等待至 %s",
-                           next_run.strftime("%Y-%m-%d %H:%M:%S"))
+
+    def _warn(remaining: float) -> None:
+        logger.warning("时钟跳变或唤醒过早，继续等待至 %s",
+                       next_run.strftime("%Y-%m-%d %H:%M:%S"))
+
+    await wait_until_wall_clock(next_run, slice_seconds=interval,
+                                on_slice=_beat, on_overslept=_warn)
 
 
 def schedule_at(hour: int, minute: int = 0, second: int = 0,
@@ -130,15 +130,11 @@ def schedule_at(hour: int, minute: int = 0, second: int = 0,
                     if heartbeat is not None and heartbeat_interval > 0:
                         await _wait_with_heartbeat(next_run, heartbeat, heartbeat_interval)
                     else:
-                        await asyncio.sleep(wait_seconds)
-                        while True:
-                            remaining = (next_run - datetime.now()).total_seconds()
-                            if remaining <= 0:
-                                break
+                        def _warn(remaining: float) -> None:
                             logger.warning("时钟跳变或唤醒过早，继续等待 %.0f 秒至 %s",
                                            remaining,
                                            next_run.strftime("%Y-%m-%d %H:%M:%S"))
-                            await asyncio.sleep(remaining)
+                        await wait_until_wall_clock(next_run, on_overslept=_warn)
 
                 late_seconds = (datetime.now() - next_run).total_seconds()
                 if late_seconds > 60:

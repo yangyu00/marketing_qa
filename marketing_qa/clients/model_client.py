@@ -19,13 +19,13 @@ logger = logging.getLogger(__name__)
 class ModelClient:
     """可调用的批次级模型客户端，用完需 await aclose()。"""
 
-    def __init__(self, config: dict, quota=None):
+    def __init__(self, config: dict, quota=None, concurrency: int | None = None):
         self._config = config
         self._session = None
         # 唯一限流点：常驻由 cli 注入跨进程 token 配额（请求级），
-        # 未注入时回落进程内信号量
-        self._quota = quota if quota is not None else asyncio.Semaphore(
-            max(1, int(config["MODEL_CONCURRENCY"])))
+        # 未注入时按显式传入的并发度回落进程内信号量
+        limit = concurrency if concurrency is not None else config["MODEL_CONCURRENCY"]
+        self._quota = quota if quota is not None else asyncio.Semaphore(max(1, int(limit)))
 
     async def _ensure_session(self):
         if self._session is None:
@@ -65,7 +65,7 @@ class ModelClient:
                 logger.error("模型返回结构异常（第 %d 次）: %s", attempt, exc)
                 return ""
             except (asyncio.TimeoutError, TimeoutError):
-                logger.warning("模型请求超时（第 %d/%d 次），地址 %s",
+                logger.warning("模型请求或配额等待超时（第 %d/%d 次），地址 %s",
                                attempt, max_retries, self._config["BASE_URL"])
             except Exception as exc:
                 logger.warning("模型请求失败（第 %d/%d 次）: %s", attempt, max_retries, exc)
@@ -82,8 +82,9 @@ class ModelClient:
             self._session = None
 
 
-def make_model_api(config: dict, quota=None) -> ModelClient:
-    return ModelClient(config, quota)
+def make_model_api(config: dict, quota=None,
+                   concurrency: int | None = None) -> ModelClient:
+    return ModelClient(config, quota, concurrency=concurrency)
 
 
 async def async_llm_batch_queries(model_api: Callable, sys_contents: List[str],

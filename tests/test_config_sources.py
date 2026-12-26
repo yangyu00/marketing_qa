@@ -5,10 +5,14 @@ from __future__ import annotations
 import dataclasses
 import unittest
 
-from marketing_qa.config.defaults import PLATFORM_SETTING_DEFAULTS
 from marketing_qa.config import settings as cfg
-from marketing_qa.config.settings import (ConfigurationError, Settings,
-                                          contract_fields, reject_contract_overrides)
+from marketing_qa.config.defaults import PLATFORM_SETTING_DEFAULTS
+from marketing_qa.config.settings import (
+    ConfigurationError,
+    Settings,
+    contract_fields,
+    reject_contract_overrides,
+)
 from marketing_qa.profiles import PROFILE_NAMES, get_profile
 
 

@@ -16,7 +16,7 @@ from unittest.mock import patch
 import scripts.alert_status as alert_status
 from marketing_qa import cli
 from marketing_qa.config.settings import Settings
-from marketing_qa.runtime import budget, healthcheck
+from marketing_qa.runtime import batch, budget, healthcheck
 from marketing_qa.runtime import status as batch_status
 from marketing_qa.runtime.scheduler import SequentialTaskScheduler
 
@@ -117,7 +117,7 @@ class CatchUpTest(unittest.TestCase):
 class SessionReuseTest(unittest.TestCase):
     def test_pipeline_injects_single_client(self):
         s = Settings.default()
-        tasks, cfg = cli._task_pipeline(s, datetime(2026, 12, 24))
+        tasks, cfg = batch.task_pipeline(s, datetime(2026, 12, 24))
         self.assertEqual(len(tasks), 4)
         self.assertIs(cfg["MODEL_CLIENT"], cfg["MODEL_CLIENT"])
         for _, args, _ in tasks:
@@ -135,7 +135,7 @@ class SessionReuseTest(unittest.TestCase):
                 return None
 
         client = FakeClient()
-        asyncio.run(cli._run_scheduler(FakeScheduler(), {"MODEL_CLIENT": client}))
+        asyncio.run(batch.run_scheduler(FakeScheduler(), {"MODEL_CLIENT": client}))
         self.assertEqual(closed, [True])
 
 
