@@ -5,7 +5,6 @@
 - 并发度按 MODEL_CONCURRENCY 在每次请求限流，与分块行数 BATCH_SIZE 解耦；
   跨进程配额由 CLI 注入本客户端、在请求级获取，常驻容器与 --once 补跑容器共享 token；
 - 超时 / 网络异常按 MQ_MODEL_MAX_RETRIES 退避重试，耗尽或返回结构异常降级为空串；
-- aiohttp 惰性导入：全离线回归测试不需要安装第三方网络栈。
 """
 
 from __future__ import annotations

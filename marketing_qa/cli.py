@@ -42,7 +42,6 @@ CATCH_UP_MAX_LATE_SECONDS = 3 * 24 * 3600
 
 _CATCH_UP_ATTEMPTED: set[str] = set()
 
-# 兼容入口：批次链路实现已下沉到 runtime/batch.py，常驻与补跑共用
 _lock_for = batch.schedule_lock
 _acquire_batch_lock = batch.acquire_batch_lock
 _run_scheduler = batch.run_scheduler
@@ -50,7 +49,7 @@ _task_pipeline = batch.task_pipeline
 
 
 def global_model_concurrency(settings_map: dict[str, Settings]) -> int:
-    """各业务线配额之和；配额按线独立，不再取最大值合并成单一总闸。"""
+    """各业务线配额之和；配额按线独立。"""
     return sum(s.model_concurrency for s in settings_map.values())
 
 

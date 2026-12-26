@@ -5,7 +5,7 @@ set -euo pipefail
 IMAGE="${IMAGE:-docker.io/library/marketing_qa:selfcontained}"
 CONTAINER_NAME="${CONTAINER_NAME:-marketing_qa}"
 ACTIVE_CONTAINER_NAME="$CONTAINER_NAME"
-WORKING_DIR="${WORKING_DIR:-/app}"          # 与 Dockerfile 的 WORKDIR 一致
+WORKING_DIR="${WORKING_DIR:-/app}"
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${PROJECT_ROOT_OVERRIDE:-${PROJECT_ROOT}}"
 HOST_UID="$(id -u)"
@@ -85,7 +85,7 @@ prepare_name() {
     docker rm -f "$ACTIVE_CONTAINER_NAME" >/dev/null || true
 }
 
-# 模式唯一清单：case 分支、usage() 与 how_to_run.txt 由
+# 模式唯一清单：case 分支与 how_to_run.txt 由
 # tests/test_doc_consistency.py::test_run_sh_modes_are_in_sync 守卫一致性
 MODES=(schedule all once check cli exec cleanup alert test shell logs stop rm help)
 

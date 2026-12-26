@@ -32,7 +32,7 @@ MODEL_QUOTAS: ContextVar = ContextVar("marketing_qa_model_quotas", default={})
 
 
 def set_quotas(quotas: dict) -> None:
-    """登记本进程各业务线的配额对象（按线独立，不取最大值合并）。"""
+    """登记本进程各业务线的配额对象（按线独立）。"""
     MODEL_QUOTAS.set(dict(quotas))
 
 

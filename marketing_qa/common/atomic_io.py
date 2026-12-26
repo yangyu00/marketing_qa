@@ -20,7 +20,7 @@ def is_cancelled(config) -> bool:
     """批次已被 wait_for 超时/取消。
 
     唯一的取消判定口径，供同步 IO 开工前与远端回传落正式名前共用；
-    ``CANCEL_EVENT`` 由 cli._task_pipeline 注入 transport_config。
+    ``CANCEL_EVENT`` 由 runtime/batch.py::task_pipeline 注入 transport_config。
     """
     event = config.get("CANCEL_EVENT")
     return event is not None and event.is_set()

@@ -13,7 +13,7 @@ FINISH_MARGIN_SECONDS = 300
 SFTP_ATTEMPT_IO_OVERHEAD = (CONNECT_TIMEOUT + BANNER_TIMEOUT
                             + AUTH_TIMEOUT + CHANNEL_TIMEOUT)
 
-# 取数窗口最多占「两次唤起间隔」的比例；剩余留给阶段 2~4 与收尾
+# 取数窗口最多占批次上限的比例；剩余留给阶段 2~4 与收尾
 FETCH_WINDOW_RATIO = 1 / 3
 # 整批上限最多占调度周期的比例，给下一轮唤起留足确定的收尾空隙，
 # 避免上游晚到时批次几乎吃满整天
@@ -55,7 +55,7 @@ def batch_budget(settings) -> float:
 
 
 def fetch_budget(settings, max_seconds: float | None = None) -> float:
-    """取数阶段可用秒数：先扣回传预留与收尾，再压到周期比例内。"""
+    """取数阶段可用秒数：先扣回传预留与收尾，再压到批次上限的 FETCH_WINDOW_RATIO 内。"""
     cap = batch_budget(settings) if max_seconds is None else max_seconds
     remaining = max(0.0, cap - compute_upload_reserve(settings) - FINISH_MARGIN_SECONDS)
     return max(0.0, min(remaining, cap * FETCH_WINDOW_RATIO))

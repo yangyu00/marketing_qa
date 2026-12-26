@@ -1,6 +1,6 @@
 """顺序任务调度器与每日定时装饰器。
 
-- 批次按触发时间排序，逐个顺序执行；任一任务失败即中止并抛 BatchFailedError；
+- 批次按创建顺序逐个执行；任一任务失败即中止并抛 BatchFailedError；
 - 没有状态机、注册表与查询接口：常驻互斥由 runtime.lock 承担，失败可观测由 CLI 承担。
 """
 
@@ -37,8 +37,7 @@ class ScheduledBatch:
 class SequentialTaskScheduler:
     """顺序执行的任务调度器（先创建先执行，无排序/状态机）。
 
-    实际调用方每批次只创建一批，按触发时间排序从未生效；保留批次对象仅为
-    携带 trigger_date 与任务元组。
+    实际调用方每批次只创建一批；保留批次对象仅为携带 trigger_time 与任务元组。
     """
 
     def __init__(self):

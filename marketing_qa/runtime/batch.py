@@ -8,8 +8,6 @@
 * 补跑：``strict=True``（锁冲突拒绝执行）、``spec`` 可裁剪步骤、
   ``status_owner=once``（独立状态分片，收尾时移除）。
 
-补跑因此同样拿到批次超时、取消事件与取数截止时间，不再出现「20 小时无
-截止轮询」「超时取消仍落正式远端名」「HEALTHCHECK/告警看不见补跑进展」。
 """
 
 from __future__ import annotations

@@ -152,6 +152,9 @@ Settings.from_env(profile=...) → validate`。进程环境变量优先于 `.env
 显式传给 `run()`，再由 `transport_config()` 投影成任务字典，任务侧不读环境变量、
 不读全局单例。
 
+CLI 参数默认值与开关：`--spec` 默认 0（跑全部四步，仅 `--once` 下可设 1~4）、
+`--log-level` 默认 INFO；`--no-env-file` 完全跳过 `.env` 加载，只用进程环境变量。
+
 `.env` 路径单源：`config/env.py::env_file_path()` 是唯一解析点（`MARKETING_QA_ENV_FILE`
 优先，否则 `PROJECT_ROOT/.env`）。`--env-file` 只影响当前 CLI 进程，适合一次性自检 /
 补跑；容器常驻部署用 `MARKETING_QA_ENV_FILE` 指定自定义路径，`run.sh` 会把它注入 `-e`，
