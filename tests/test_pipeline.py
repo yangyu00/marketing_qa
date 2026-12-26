@@ -106,13 +106,40 @@ class PipelineOfflineTest(unittest.TestCase):
             self.assertFalse(list(s.local_output_dir.glob("*.part")))
 
     def test_empty_ratio_guard_blocks_batch(self):
+        """守卫后移：阶段 2 保留 ERROR 明细，阶段 3 收尾判定阻止回传且产物不丢。"""
         with tempfile.TemporaryDirectory() as tmp:
-            s = self._settings(Path(tmp))
+            s = self._settings(Path(tmp), MQ_RETRY_ROUNDS=1,
+                               MQ_RETRY_INTERVAL_SECONDS=0)
             self._prepare(s)
-            with self.assertRaises(BatchFailedError):
-                self._run_spec(s, 2, _empty_batch)
-            self.assertFalse(s.output_path(TRIGGER).exists())
+            self._run_spec(s, 2, _empty_batch)
+            self.assertEqual(_tsv(s.output_path(TRIGGER)), [])
+            self.assertEqual(len(_raw_rows(s.error_path(TRIGGER))), 6)
             self.assertFalse(list(s.local_output_dir.glob("*.part")))
+            with self.assertRaises(BatchFailedError):
+                self._run_spec(s, 3, _empty_batch)
+            self.assertEqual(len(_raw_rows(s.error_path(TRIGGER))), 6)
+            self.assertFalse(list(s.local_output_dir.glob("*.part")))
+
+    def test_guard_passes_after_recovery(self):
+        """模型恢复后，严格阈值下重分析仍能放行，无需全量重调模型。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._settings(Path(tmp), MQ_RETRY_ROUNDS=1,
+                               MQ_RETRY_INTERVAL_SECONDS=0)
+            self._prepare(s)
+            self._run_spec(s, 2, _empty_batch)
+            self._run_spec(s, 3)
+            self.assertEqual(len(_tsv(s.output_path(TRIGGER))), 6)
+            self.assertEqual(_tsv(s.error_path(TRIGGER)), [])
+            self.assertFalse(list(s.local_output_dir.glob("*.part")))
+
+    def test_guard_runs_even_with_zero_retry_rounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._settings(Path(tmp), MQ_RETRY_ROUNDS=0)
+            self._prepare(s)
+            self._run_spec(s, 2, _empty_batch)
+            with self.assertRaises(BatchFailedError):
+                self._run_spec(s, 3, _empty_batch)
+            self.assertEqual(len(_raw_rows(s.error_path(TRIGGER))), 6)
 
     def test_spec3_recovers_error_rows(self):
         with tempfile.TemporaryDirectory() as tmp:

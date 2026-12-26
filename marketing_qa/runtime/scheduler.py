@@ -66,18 +66,24 @@ class SequentialTaskScheduler:
 
 async def _wait_with_heartbeat(next_run: datetime, heartbeat: Callable,
                                interval: float) -> None:
-    """等待期间按墙上钟分片复核，并周期性回调心跳。"""
+    """等待期间按墙上钟分片复核，并周期性回调心跳。
+
+    「时钟跳变 / 唤醒过早」只在**本应到点的最后一片**睡完后仍未到目标时刻时
+    才告警；普通分片（step < remaining）是正常行为，不能每次心跳都打 WARNING，
+    否则按 60s 心跳每天会产生上千条噪声并淹没真正的时钟异常。
+    """
     while True:
         remaining = (next_run - datetime.now()).total_seconds()
         if remaining <= 0:
             return
         step = min(remaining, interval)
+        final_slice = step >= remaining
         await asyncio.sleep(step)
         try:
             await asyncio.to_thread(heartbeat)
         except Exception as exc:
             logger.warning("调度空闲心跳刷新失败（不影响调度）: %s", exc)
-        if step < remaining:
+        if final_slice and (next_run - datetime.now()).total_seconds() > 0:
             logger.warning("时钟跳变或唤醒过早，继续等待至 %s",
                            next_run.strftime("%Y-%m-%d %H:%M:%S"))
 

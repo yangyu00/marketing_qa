@@ -29,7 +29,8 @@ from .config.settings import ConfigurationError, Settings, resolve_profiles
 from .runtime import lock as file_lock
 from .runtime import model_quota
 from .runtime import status as batch_status
-from .runtime.budget import batch_budget, compute_batch_budget, fetch_budget
+from .runtime.budget import (batch_budget, compute_batch_budget,
+                             compute_upload_reserve, fetch_budget)
 from .runtime.logging_conf import configure_logging
 from .runtime.retention import TMP_MAX_AGE_SECONDS, cleanup, cleanup_many
 from .runtime.scheduler import SequentialTaskScheduler, schedule_at
@@ -70,13 +71,22 @@ async def _acquire_batch_lock(settings: Settings, *, strict: bool):
 
 
 async def _run_scheduler(scheduler: SequentialTaskScheduler, config: dict) -> None:
-    """统一批次级模型会话的生命周期：生成与重分析阶段复用同一连接池。"""
+    """统一批次级模型会话的生命周期：生成与重分析阶段复用同一连接池。
+
+    wait_for 超时会取消本协程，finally 里的 await 若被二次取消会留下未关闭的
+    aiohttp 会话；shield 让 aclose 在独立任务里跑完，常驻进程不再累积连接泄漏。
+    """
     client = config.get("MODEL_CLIENT")
     try:
         await scheduler.run()
     finally:
         if client is not None:
-            await client.aclose()
+            try:
+                await asyncio.shield(client.aclose())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("批次级模型会话关闭失败（不影响批次结果）: %s", exc)
 
 
 def parse_args(argv: list | None = None) -> argparse.Namespace:
@@ -132,15 +142,13 @@ def _task_pipeline(settings: Settings, trigger_time: datetime,
     from marketing_qa.pipeline.upload import sftp_put
 
     cfg = settings.transport_config(trigger_time)
-    # 整批次一个 ClientSession：阶段 2 与阶段 3 复用，由 _run_scheduler 收尾关闭
-    cfg["MODEL_CLIENT"] = make_model_api(cfg)
+    # 整批次一个 ClientSession：阶段 2 与阶段 3 复用，由 _run_scheduler 收尾关闭；
+    # 跨进程配额直接注入客户端，按单次请求取用
+    cfg["MODEL_CLIENT"] = make_model_api(cfg, _MODEL_SEMAPHORE.get())
     if cancel_event is not None:
         cfg["CANCEL_EVENT"] = cancel_event
     if fetch_deadline is not None:
         cfg["FETCH_DEADLINE"] = fetch_deadline
-    quota = _MODEL_SEMAPHORE.get()
-    if quota is not None:
-        cfg["BATCH_QUOTA"] = quota
     tasks = [
         (sftp_get, (cfg,), {}),
         (generate_qa, (cfg,), {}),
@@ -230,9 +238,7 @@ async def _run_batch_cycle(settings: Settings,
             try:
                 await asyncio.to_thread(
                     cleanup, settings,
-                    tmp_max_age_seconds=max(
-                        TMP_MAX_AGE_SECONDS,
-                        min(compute_batch_budget(settings), 24 * 3600)),
+                    tmp_max_age_seconds=TMP_MAX_AGE_SECONDS,
                     tmp_scope="profile",
                 )
             except Exception as exc:
@@ -365,6 +371,16 @@ async def run(settings_map: dict[str, Settings], args: argparse.Namespace) -> No
                 settings.delay_second, settings.batch_size,
                 settings.local_input_dir, settings.local_output_dir,
                 settings.input_filename(now), settings.output_filename(now),
+            )
+            logger.info(
+                "[%s] 生效预算：批次上限 %.2fh（理论 %.2fh，受调度周期截断），"
+                "取数窗口 %.2fh，回传预留 %.0fs；.part 活跃保护 %ss",
+                settings.profile,
+                batch_budget(settings) / 3600,
+                compute_batch_budget(settings) / 3600,
+                fetch_budget(settings) / 3600,
+                compute_upload_reserve(settings),
+                TMP_MAX_AGE_SECONDS,
             )
         return
 

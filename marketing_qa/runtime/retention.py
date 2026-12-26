@@ -15,6 +15,8 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from marketing_qa.config.settings import ConfigurationError
+
 logger = logging.getLogger(__name__)
 
 TMP_SUFFIXES = (".part", ".tmp")
@@ -64,14 +66,14 @@ def cleanup_many(settings_list, now: datetime | None = None,
                  tmp_scope: str = "all") -> dict:
     """一次扫描覆盖多套业务线命名契约，供启动前 / --cleanup-only / 单线清理使用。"""
     if tmp_scope not in ("all", "profile"):
-        raise ValueError(f"未知残留作用域: {tmp_scope!r}")
+        raise ConfigurationError(f"未知残留作用域: {tmp_scope!r}")
     settings_list = list(settings_list)
     if not settings_list:
         return {"removed": [], "candidates": [], "dry_run": False}
 
     dry_runs = {bool(s.retention_dry_run) for s in settings_list}
     if len(dry_runs) > 1:
-        raise ValueError("各业务线 MQ_RETENTION_DRY_RUN 不一致，无法合并清理")
+        raise ConfigurationError("各业务线 MQ_RETENTION_DRY_RUN 不一致，无法合并清理")
     dry_run = next(iter(dry_runs))
     now = now or datetime.now()
 

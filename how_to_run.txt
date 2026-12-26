@@ -28,6 +28,9 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     PROJECT_ROOT_OVERRIDE 覆盖），容器内工作目录 WORKING_DIR 默认 /app。
   * 整个项目目录以 -v <项目根>:/app 挂进容器，源码、.env、inbox/、output/
     都在宿主机；挂卷覆盖镜像内 /app 同名内容，改代码/脚本无需重建镜像。
+    镜像内的源码副本只用于脱卷时让 HEALTHCHECK 仍能启动，实际执行代码以挂卷
+    为准，因此镜像 tag 与运行代码没有版本绑定关系；排障/回滚请记录项目根的
+    commit 或源码版本号，不要以镜像 tag 判断跑的是哪一版。
   * 项目根由 MQ_PROJECT_ROOT 显式指定时优先，否则等于启动工作目录；
     容器挂卷运行不安装包，也不需要设置 MQ_PROJECT_ROOT。
   * 容器名固定为 marketing_qa（CONTAINER_NAME 可覆盖）。
@@ -118,9 +121,13 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     常驻每批次收尾由 cleanup 按业务线隔离回收残留。
 
 
-5. 端口口径
------------
-  调度时刻与文件名内 14 位时间戳按进程本地时间计算。
+5. 端口与时间口径
+-----------------
+  调度时刻与文件名内 14 位时间戳按进程本地时间计算（naive datetime.now()）。
+  运行前提：容器固定注入 -e TZ=Asia/Shanghai，宿主机时钟稳定；调度等待、
+  空闲心跳与取数等待均按墙上钟分片复核，容器长时间暂停恢复或宿主机大幅校时
+  会直接影响触发时刻与文件名日期。这类场景需人工确认窗口日期后补跑，
+  不要依赖进程内自动补偿。
 
 
 6. 进程结构与启动后自检
@@ -146,7 +153,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
       python3 scripts/alert_status.py
 
   验收成功信号：`./run.sh test` / `python3 -m unittest discover -s tests -v`
-  以退出码 0 结束；`./run.sh check` 打印「配置自检通过」且退出码 0；
+  以退出码 0 结束；`./run.sh check` 打印「配置自检通过」与「生效预算」
+  （批次上限 / 理论预算 / 取数窗口 / 回传预留 / .part 保护期）且退出码 0；
   `./run.sh exec python3 -m marketing_qa.runtime.healthcheck` 打印
   `healthcheck: healthy - ...` 且退出码 0；
   `./run.sh alert` 在状态正常时打印 `ok: 各业务线状态正常` 且退出码 0。
@@ -182,9 +190,11 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   * 取数长时间轮询：`F09243{YYYYMMDD}000000.AVL` 由上游放到远端目录，
     sftp_get 按 600s 间隔最多 120 次；耗尽抛 SftpFetchError，
     常驻只重启本线，--once 以退出码 3 结束。
-  * 质检结果大量为空：模型降级或解析失败的行进 ERROR 明细，由
-    retry_on_error 有限轮重分析；占比超过 MQ_MAX_EMPTY_QA_RATIO 时批次直接失败、
-    不回传，避免把空结果交给下游。
+  * 质检结果大量为空：模型降级或解析失败的行完整写入 ERROR 明细，由
+    retry_on_error 有限轮重分析；重分析收尾时占比仍超过 MQ_MAX_EMPTY_QA_RATIO 才
+    判批次失败、不回传，避免把空结果交给下游。主产物与 ERROR 明细都会保留，
+    可用 ./run.sh once <日期> --profile marketing --spec 3 继续重分析，
+    不必全量重调模型；确认结果无误后用 --spec 4 定点回传。
   * 回传中断：认证/信道类故障快速失败（退出码 2），连接暂不可用与传输中断
     按 MQ_UPLOAD_RETRY_TIMES 重试；put 失败会先清理远端 .part，清理失败时残留由远端侧保留策略处理。
   * 产物没落正式名：检查 output/ 下是否有 .part 残留（1 小时内受保护），

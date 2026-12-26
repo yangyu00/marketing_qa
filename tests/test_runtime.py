@@ -42,6 +42,72 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(calls, ["a", "b", "x"])
 
 
+class SchedulerHeartbeatTest(unittest.TestCase):
+    """普通心跳分片不得刷「时钟跳变」WARNING，真跳变仍须告警。"""
+
+    class FakeDatetime(datetime):
+        seq: list = []
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.seq.pop(0) if len(cls.seq) > 1 else cls.seq[0]
+
+    @staticmethod
+    async def _fake_sleep(seconds):
+        return None
+
+    def _run_wait(self, timeline):
+        from marketing_qa.runtime import scheduler as sched
+        self.FakeDatetime.seq = list(timeline)
+        with patch.object(sched, "datetime", self.FakeDatetime), \
+             patch.object(sched.asyncio, "sleep", self._fake_sleep), \
+             patch.object(sched.logger, "warning") as warn:
+            asyncio.run(sched._wait_with_heartbeat(
+                datetime(2026, 12, 26, 1, 8, 0), lambda: None, 60))
+        return warn
+
+    def test_normal_slices_are_silent(self):
+        warn = self._run_wait([
+            datetime(2026, 12, 26, 1, 5, 0),
+            datetime(2026, 12, 26, 1, 6, 0),
+            datetime(2026, 12, 26, 1, 7, 0),
+            datetime(2026, 12, 26, 1, 8, 0),
+            datetime(2026, 12, 26, 1, 8, 0),
+        ])
+        warn.assert_not_called()
+
+    def test_real_clock_skew_still_warns(self):
+        warn = self._run_wait([
+            datetime(2026, 12, 26, 1, 5, 0),
+            datetime(2026, 12, 26, 1, 6, 0),
+            datetime(2026, 12, 26, 1, 7, 0),
+            datetime(2026, 12, 26, 1, 7, 30),
+            datetime(2026, 12, 26, 1, 7, 30),
+            datetime(2026, 12, 26, 1, 8, 0),
+            datetime(2026, 12, 26, 1, 8, 0),
+        ])
+        self.assertEqual(warn.call_count, 1)
+        self.assertIn("时钟跳变", warn.call_args[0][0])
+
+
+class ModelQuotaInjectionTest(unittest.TestCase):
+    def test_quota_is_request_scoped(self):
+        from marketing_qa.clients.model_client import make_model_api
+        from marketing_qa.pipeline import _batch_process
+        quota = asyncio.Semaphore(2)
+        client = make_model_api({"MODEL_CONCURRENCY": 2}, quota)
+        self.assertIs(client._quota, quota)
+        self.assertFalse(hasattr(client, "_semaphore"))
+
+        async def fake(_client, sys_contents, _user):
+            return ["" for _ in sys_contents]
+
+        with patch.object(_batch_process, "async_llm_batch_queries", fake):
+            got = asyncio.run(_batch_process.batch_query(
+                {"BATCH_QUOTA": object()}, None, ["s1", "s2"], ["u1", "u2"]))
+        self.assertEqual(got, ["", ""])
+
+
 class LockTest(unittest.TestCase):
     def test_acquire_release(self):
         with tempfile.TemporaryDirectory() as tmp:

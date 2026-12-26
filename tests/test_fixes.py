@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -155,6 +158,25 @@ class AlertParityTest(unittest.TestCase):
                     root=root, now=now + timedelta(seconds=600))
             self.assertFalse(ok)
             self.assertIn("陈旧", reason)
+
+    def test_alert_defaults_to_script_project_root(self):
+        self.assertEqual(alert_status.status_dirs(), [alert_status.ROOT / "output"])
+
+    def test_alert_from_foreign_cwd_uses_script_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = ("import sys; sys.path.insert(0, %r); "
+                    "import scripts.alert_status as a; print(a.status_dirs()[0])" % str(ROOT))
+            out = subprocess.check_output([sys.executable, "-c", code],
+                                          cwd=tmp, text=True)
+        self.assertEqual(out.strip(), str(ROOT / "output"))
+
+    def test_explicit_root_respects_custom_output_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "custom").mkdir()
+            with patch.dict(os.environ, {"MQ_LOCAL_OUTPUT_DIR": "custom"}):
+                self.assertEqual(batch_status.configured_status_dirs(root),
+                                 [root / "custom"])
 
     def test_alert_reports_missing_status(self):
         with tempfile.TemporaryDirectory() as tmp:

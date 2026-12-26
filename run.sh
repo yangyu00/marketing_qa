@@ -167,14 +167,7 @@ case "$MODE" in
         fi
         CMD=(python3 -m marketing_qa --once "$1"); shift
         if [[ $# -gt 0 ]]; then CMD+=("$@"); fi
-        HAS_PROFILE=0
-        for arg in "$@"; do
-            case "$arg" in --profile|--profile=*) HAS_PROFILE=1 ;; esac
-        done
-        if [[ "$HAS_PROFILE" == "0" ]]; then
-            echo "错误: once 模式必须用 --profile 指定业务线（marketing）" >&2
-            exit 2
-        fi
+        # --profile / --spec 的组合校验由 CLI argparse 统一负责，此处不再重复一份口径
         ;;
     check)      CMD=(python3 -m marketing_qa --check "$@") ;;
     cli)        CMD=(python3 -m marketing_qa "$@") ;;

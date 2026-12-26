@@ -1,6 +1,6 @@
 """跨进程模型并发总闸：用 N 个 token 文件 + ``fcntl.flock`` 实现可跨容器共享的配额。
 
-一个模型分块必须先非阻塞拿到一个 token，拿不到就异步退避重试，释放时解锁。
+一次模型请求必须先非阻塞拿到一个 token，拿不到就异步递增退避重试，释放时解锁。
 token 文件位于挂卷内的 ``output/``，常驻与补跑容器看到同一份目录。
 无 fcntl 的平台回落到 ``asyncio.Semaphore``（退化为进程内限流）。
 """
@@ -62,11 +62,13 @@ class CrossProcessQuota:
         return None
 
     async def acquire(self) -> _Lease:
+        delay = self._poll_interval
         while True:
             lease = await asyncio.to_thread(self._try_acquire)
             if lease is not None:
                 return lease
-            await asyncio.sleep(self._poll_interval)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, POLL_INTERVAL_SECONDS * 4)
 
     def release(self, lease: _Lease | None) -> None:
         if lease is None or lease.fd is None:

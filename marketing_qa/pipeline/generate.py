@@ -4,7 +4,10 @@
 - 读取 / 渲染 / 调用 / 解析由 ``pipeline/_batch_process.py`` 统一承担（与阶段 3 共用）；
 - 模型客户端由 CLI 在批次入口创建一次，generate 与 retry 跨阶段复用同一会话；
 - 三份产物都先写 .part 再原子 replace，异常时清理半成品；
-- 无可处理行直接失败，不落 0 字节正式产物；空结果比例超阈值判批次失败。
+- 无可处理行直接失败，不落 0 字节正式产物；
+- 空结果行完整写入 ERROR 明细并正常落盘，比例守卫后移到 ``retry_on_error``
+  收尾判定，让重分析真正有机会恢复模型降级产生的空结果，失败后也可用
+  ``--once --spec 3`` 定点重跑而无需全量重调模型。
 """
 
 from __future__ import annotations
@@ -29,7 +32,6 @@ async def generate_qa(config):
     error_path = config["ERROR_PATH"]
     skip_path = config["SKIP_PATH"]
     expected_columns = int(config["INPUT_COLUMN_COUNT"])
-    max_empty_ratio = float(config["MAX_EMPTY_QA_RATIO"])
     client = config["MODEL_CLIENT"]
 
     if not os.path.exists(input_path):
@@ -65,10 +67,8 @@ async def generate_qa(config):
         if expected_rows == 0:
             raise PipelineResultError(
                 f"输入文件无符合契约的可处理行（跳过 {skipped_rows} 行），拒绝写出空结果")
-        if empty_rows / expected_rows > max_empty_ratio:
-            raise PipelineResultError(
-                f"空质检结果比例超标: {empty_rows}/{expected_rows} 行为空，"
-                f"阈值 {max_empty_ratio:.0%}，疑似模型服务故障，拒绝回传")
 
-    logger.info("已完成文件解析：跳过 %d 行，输出 %d 行（转 ERROR %d 行），原子写出 %s",
-                skipped_rows, output_rows, empty_rows, output_path)
+    logger.info("已完成文件解析：跳过 %d 行，输出 %d 行（转 ERROR %d 行），原子写出 %s；"
+                "空结果占比 %.1f%%，由重分析阶段收尾守卫判定是否可回传",
+                skipped_rows, output_rows, empty_rows, output_path,
+                (empty_rows / expected_rows * 100) if expected_rows else 0.0)

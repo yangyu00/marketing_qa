@@ -2,8 +2,8 @@
 
 - 配置由流水线的 transport_config 显式注入；
 - 整个批次复用一个 aiohttp ClientSession（连接池）；
-- 并发度由 MODEL_CONCURRENCY 单独限流，与分块行数 BATCH_SIZE 解耦；
-  跨进程配额在 generate / retry 的分块级获取，常驻容器与 --once 补跑容器共享 token；
+- 并发度按 MODEL_CONCURRENCY 在每次请求限流，与分块行数 BATCH_SIZE 解耦；
+  跨进程配额由 CLI 注入本客户端、在请求级获取，常驻容器与 --once 补跑容器共享 token；
 - 超时 / 网络异常按 MQ_MODEL_MAX_RETRIES 退避重试，耗尽或返回结构异常降级为空串；
 - aiohttp 惰性导入：全离线回归测试不需要安装第三方网络栈。
 """
@@ -20,10 +20,13 @@ logger = logging.getLogger(__name__)
 class ModelClient:
     """可调用的批次级模型客户端，用完需 await aclose()。"""
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, quota=None):
         self._config = config
         self._session = None
-        self._semaphore = asyncio.Semaphore(max(1, int(config["MODEL_CONCURRENCY"])))
+        # 唯一限流点：常驻由 cli 注入跨进程 token 配额（请求级），
+        # 未注入时回落进程内信号量；不再叠加「分块级配额 + 请求级信号量」两层口径。
+        self._quota = quota if quota is not None else asyncio.Semaphore(
+            max(1, int(config["MODEL_CONCURRENCY"])))
 
     async def _ensure_session(self):
         if self._session is None:
@@ -51,7 +54,7 @@ class ModelClient:
 
         for attempt in range(1, max_retries + 1):
             try:
-                async with self._semaphore:
+                async with self._quota:
                     session = await self._ensure_session()
                     async with session.post(
                         self._config["BASE_URL"], json=post_data, headers=headers
@@ -80,8 +83,8 @@ class ModelClient:
             self._session = None
 
 
-def make_model_api(config: dict) -> ModelClient:
-    return ModelClient(config)
+def make_model_api(config: dict, quota=None) -> ModelClient:
+    return ModelClient(config, quota)
 
 
 async def async_llm_batch_queries(model_api: Callable, sys_contents: List[str],

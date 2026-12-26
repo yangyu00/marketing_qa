@@ -27,12 +27,12 @@ def tsv_line(values) -> str:
 
 
 async def batch_query(config, client, sys_contents, user_contents) -> list:
-    """一个分块只占一次跨进程配额，块内并发由 ModelClient 的进程内信号量限流。"""
-    quota = config.get("BATCH_QUOTA")
-    if quota is None:
-        return await async_llm_batch_queries(client, sys_contents, user_contents)
-    async with quota:
-        return await async_llm_batch_queries(client, sys_contents, user_contents)
+    """块内并发发起；并发上限由 ModelClient 在**每次请求**粒度取配额。
+
+    配额不再按整块占用，避免「块数 × 块内请求数」把跨进程总闸放大成
+    ``MODEL_CONCURRENCY × BATCH_SIZE``。config 保留在签名里供调用方统一传参。
+    """
+    return await async_llm_batch_queries(client, sys_contents, user_contents)
 
 
 @dataclass(frozen=True)

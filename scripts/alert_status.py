@@ -26,14 +26,20 @@ from marketing_qa.runtime import status as batch_status  # noqa: E402
 
 def status_dirs(root: Path | None = None) -> list[Path]:
     """状态目录解析复用 runtime.status.configured_status_dirs。"""
-    return batch_status.configured_status_dirs(root)
+    return batch_status.configured_status_dirs(root or ROOT)
 
 
 def evaluate(root: Path | None = None, now: datetime | None = None,
              max_consecutive: int = 1) -> list[str]:
-    """返回告警文本列表；空列表表示全部业务线正常。"""
+    """返回告警文本列表；空列表表示全部业务线正常。
+
+    默认以脚本所在项目根解析（而非进程 cwd），保证从任意目录调用时与常驻写入侧
+    看到同一份状态目录；``--root`` 仍可显式覆盖。
+    """
+    root = root or ROOT
     if not batch_status.collect_statuses(root):
-        return ["尚无业务线状态文件（常驻未启动或状态目录解析不一致）"]
+        dirs = ", ".join(str(path) for path in status_dirs(root))
+        return [f"尚无业务线状态文件（常驻未启动或状态目录解析不一致）；状态目录: {dirs}"]
     return batch_status.status_alerts(root, now, consecutive_threshold=max_consecutive)
 
 

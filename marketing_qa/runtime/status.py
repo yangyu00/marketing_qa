@@ -125,11 +125,10 @@ _PATH_ENV_KEYS = ("MQ_PROFILES", "MQ_LOCAL_INPUT_DIR", "MQ_LOCAL_OUTPUT_DIR")
 def configured_status_dirs(root: Path | None = None) -> list[Path]:
     """状态目录唯一解析点，供 HEALTHCHECK 与 scripts/alert_status.py 共用。
 
-    显式 root 时按 ``<root>/output`` 判定；否则合并 .env 与进程环境中的路径键后，
-    逐业务线构造 Settings 取 local_output_dir，避免另猜一份路径。
+    合并 .env 与进程环境中的路径键；显式 root 时以 root 为基准解析
+    ``MQ_LOCAL_OUTPUT_DIR``（未配置回落 ``<root>/output``），否则逐业务线构造
+    Settings 取 local_output_dir，避免另猜一份路径与写入侧分叉。
     """
-    if root is not None:
-        return [Path(root) / "output"]
     from marketing_qa.config.env import env_file_path, parse_env_file
     from marketing_qa.config.settings import Settings, resolve_profiles
 
@@ -137,6 +136,11 @@ def configured_status_dirs(root: Path | None = None) -> list[Path]:
            if key in _PATH_ENV_KEYS}
     env.update({key: value for key, value in os.environ.items()
                 if key in _PATH_ENV_KEYS})
+    if root is not None:
+        root = Path(root)
+        raw = (env.get("MQ_LOCAL_OUTPUT_DIR") or "").strip()
+        out = Path(raw) if raw and Path(raw).is_absolute() else root / (raw or "output")
+        return [out]
     return list(dict.fromkeys(
         Settings.from_env(env, profile=name).local_output_dir
         for name in resolve_profiles(env)))
