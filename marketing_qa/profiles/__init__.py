@@ -5,8 +5,7 @@
 输入 / 输出后缀、一组 ``SETTING_DEFAULTS`` 差异补丁。平台公共默认集中在
 ``config/defaults.py``，``profiles`` 不反向依赖 ``config``。
 
-单线收敛后没有注册表、构造器字典、启用集合与惰性构造：``MARKETING_PROFILE``
-在模块导入时一次性构造，配置层直接引用这一份静态描述。
+``MARKETING_PROFILE`` 在模块导入时一次性构造，配置层直接引用这一份静态描述。
 """
 
 from __future__ import annotations

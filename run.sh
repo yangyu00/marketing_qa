@@ -22,7 +22,7 @@ RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 PULL_POLICY="${PULL_POLICY:-never}"   # 只用本地已 load 的引用，不回源 registry
 STARTUP_CHECK_SECONDS="${STARTUP_CHECK_SECONDS:-3}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-180}"       # docker stop 等待应用优雅收尾的秒数（留余量）
-# 下限口径由源码派生：SFTP 固定超时合计 + 平台默认取消收尾窗口，不在此写死秒数。
+# 下限口径由源码派生：SFTP 固定超时合计 + 平台默认取消收尾窗口，派生失败时回落 155s。
 # 同步 IO 跑在 asyncio.to_thread 里不可取消，低于该值会强杀掉批次 finally。
 MIN_STOP_TIMEOUT="$(PYTHONPATH="$PROJECT_ROOT" python3 -c '
 from marketing_qa.clients.sftp_client import SFTP_TIMEOUT_TOTAL

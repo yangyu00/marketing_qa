@@ -500,10 +500,9 @@ _BOOL_VALUES = _TRUE_VALUES | _FALSE_VALUES
 
 
 def resolve_profile(env: Optional[Mapping[str, str]] = None) -> str:
-    """校验历史 ``MQ_PROFILES`` 键并固定返回唯一业务线名。
+    """校验 ``MQ_PROFILES`` 键并固定返回唯一业务线名。
 
-    单线收敛后没有启用集合；该键仅为兼容既有 .env 保留，出现非 marketing
-    的值直接报配置错，不静默忽略。
+    出现非 marketing 的值直接报配置错，不静默忽略。
     """
     e = env if env is not None else os.environ
     raw = (e.get("MQ_PROFILES") or "").strip()

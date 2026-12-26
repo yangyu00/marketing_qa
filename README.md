@@ -84,7 +84,7 @@ ERROR 明细，由重分析收尾守卫按空结果比例判定是否属于模�
 
 | 顺序 | 任务 | 职责 |
 |---|---|---|
-| 1 | `pipeline/fetch.py::sftp_get` | 等待触发时间后，按 `MQ_INTERVAL_SECONDS` 间隔、`MQ_RETRY_TIMES` 次重试原子拉取远端输入；耗尽即抛 `SftpFetchError` |
+| 1 | `pipeline/fetch.py::sftp_get` | 等待触发时间后，按 `MQ_INTERVAL_SECONDS` 间隔、`runtime/budget.py` 派生的生效轮询次数原子拉取远端输入；耗尽即抛 `SftpFetchError` |
 | 2 | `pipeline/generate.py::generate_qa` | 分块读取、构造提示词、批次级复用模型会话并发调用、解析并原子写出主产物 / ERROR / SKIP；不提前拦截空结果比例，保证 ERROR 明细完整落盘 |
 | 3 | `pipeline/retry.py::retry_on_error` | 对 ERROR 明细做有限轮重分析，成功行原子追加主产物、剩余行原子写回 ERROR，两份 .part 同批提交且提交失败时 ERROR 复原；无找回行的轮次不重写任何正式文件，避免主产物全量复制；收尾执行空结果占比守卫决定是否可回传 |
 | 4 | `pipeline/upload.py::sftp_put` | 校验结果文件存在且非空后原子回传；失败即抛 `SftpUploadError` |
@@ -109,7 +109,6 @@ ERROR 明细，由重分析收尾守卫按空结果比例判定是否属于模�
 .
 ├── pyproject.toml / requirements.txt # 运行时依赖唯一事实源（精确锁定）；版本读 __version__；dev 组另含 ruff
 ├── REVISION                        # 无 .git 交付包的源码版本（归档日志头回落点）
-├── .github/workflows/ci.yml        # 最小 CI：离线回归 + ruff + 配置自检
 ├── .env                            # 本交付包附带的实配
 ├── .env.example                    # 唯一部署模板（占位值）
 ├── .env.full.example               # 全量可覆盖项参考清单（契约键一律注释化）
@@ -278,7 +277,7 @@ SFTP 连接超时（连接 / banner / 认证 30s、信道 60s）在 `clients/sft
 | 进程被外部杀掉留下半成品 | `run.sh stop` 先 `docker stop -t STOP_TIMEOUT`（默认 180s）发 SIGTERM，取消沿监督循环传到批次 finally：取消事件、收尾清理、`cancel_grace_seconds`（超时/取消都生效）、锁释放均执行完再归档日志与删容器；不要用 `docker kill` 绕过 |
 | 补跑容器被强杀留下状态分片 | `.batch.once.status` 正常收尾自行移除；被 OOM / `docker kill` 强杀后残留超过 2 个陈旧周期即由 `runtime/status.py::collect_statuses` 判为孤儿并回收，HEALTHCHECK 与 `./run.sh alert` 不再误报 |
 | 磁盘无界 | 启动前 / `--cleanup-only` / 常驻每批次收尾均由 `cleanup` 单套契约一次扫描；活跃 `.part/.tmp` 统一 1 小时保护；`run.log` 按 `${LOG_FILE}.since` 游标增量归档并截断轮转，容器 json-file 日志独立轮转 |
-| 改动没人兜底 | `tests/` 全离线 unittest 回归（含 `tests/test_doc_consistency.py` 的文档/模式清单/忽略规则一致性守卫）、`--check` 自检，以及 `.github/workflows/ci.yml` 的最小 CI（回归 + `python -m ruff check .` + 配置自检） |
+| 改动没人兜底 | `tests/` 全离线 unittest 回归（含 `tests/test_doc_consistency.py` 的文档/模式清单/忽略规则一致性守卫）、`--check` 自检 |
 
 调度固定为每日一次。回传阶段失败（主产物已落正式名）**不在**
 启动补跑范围内：由告警暴露后用
@@ -305,31 +304,3 @@ python3 scripts/alert_status.py               # 按状态文件告警
 ./run.sh alert                                # 容器内等价的告警入口
 ```
 
----
-
-## 7. 整改记录与验证
-
-本次整改按「验收链 → 单线收敛 → 双口径收敛 → 健壮性 → 可观测与守卫」五步顺序执行，
-基线为 `codeload` 取回的 `master` 归档包，不涉及凭据内容调整。各步口径已分别写入
-第 1~6 章，这里只留对照清单与验证结果。
-
-| 顺序 | 落点 | 关键改动 |
-|---|---|---|
-| 1 | 验收链 | 新增 `.github/workflows/ci.yml`（离线回归 + `pip install -e '.[dev]'` + ruff + `--check`），删除误提交的 `.idea/`；原包 2 failures + 1 error 消除 |
-| 2 | 单线收敛 | 删 `PROFILE_NAMES` / `_PROFILE_BUILDERS` / `get_profile()` / `settings_map` / `run_all_scheduled` / `asyncio.gather` / `--profile`，改为唯一 `MARKETING_PROFILE` 与单个 `Settings` 显式下传；锁、配额、状态、清理均改固定名，`cleanup_many()` 删除；`.env` 生效键 8 → 7 |
-| 3 | 双口径收敛 | `RETRY_TIMES` 只保留生效值（`task_pipeline` 唯一注入），名义值另命名；生效轮询按「间隔 + 150s 固定超时」截断为 25 次；38 列由 `contract/qa_io.py` 派生；`SFTP_TIMEOUT_TOTAL=150` 派生出 `MIN_STOP_TIMEOUT=155` |
-| 4 | 健壮性 | `atomic_write_pair` 让主产物与 ERROR 两份 `.part` 同批提交、失败时 ERROR 复原；`--check` 升级为项目布局强校验 |
-| 5 | 可观测与守卫 | 状态目录缺失直接判 unhealthy；锁冲突写 once 分片供 `./run.sh alert` 读取；文档守卫改为结构化断言（章节 / 表格列头 / 配置键声明表覆盖、逐行解析注释键） |
-
-验证结果（全离线，不连外部服务）：
-
-```
-python3 -m unittest discover -s tests -v   # Ran 136 tests, OK
-python3 -m ruff check .                    # All checks passed!
-python3 -m marketing_qa --check            # 退出码 0
-python3 -m marketing_qa --cleanup-only     # 退出码 0
-bash -n run.sh                             # OK
-```
-
-`--check` 摘要：批次上限 16.00h、取数窗口 5.33h、生效轮询 25 次（名义 120 次）、
-回传预留 630s、`.part` 活跃保护 3600s。

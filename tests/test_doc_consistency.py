@@ -74,10 +74,7 @@ class DocConsistencyTest(unittest.TestCase):
                         f"契约键未在清单中列出: {sorted(expected - documented)}")
 
     def test_requirements_are_pinned(self):
-        """结构化校验：逐行精确锁定、pyproject 动态取依赖、包名确有惰性导入。
-
-        不再断言「依赖恰好 N 行」，避免正常加依赖时守卫先红。
-        """
+        """结构化校验：逐行精确锁定、pyproject 动态取依赖、包名确有惰性导入。"""
         lines = [line.strip() for line in
                  (ROOT / "requirements.txt").read_text().splitlines()
                  if line.strip()]

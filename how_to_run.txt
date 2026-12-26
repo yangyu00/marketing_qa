@@ -194,7 +194,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   `./run.sh check` 还会先做项目布局强校验并打印「项目根自检通过」；
   安装在 site-packages 或从陌生 cwd 启动时布局不全直接退出码 2，提示设置 MQ_PROJECT_ROOT。
   静态检查需先装开发依赖组：pip install -e '.[dev]'，再 python -m ruff check .；
-  ruff 不在 requirements.txt（运行时依赖唯一事实源）里，CI 工作流已包含这两步。
+  ruff 不在 requirements.txt（运行时依赖唯一事实源）里。
 
   告警闭环（HEALTHCHECK 默认不因单线失败判整体 unhealthy，需编排层主动调用）：
     */5 * * * * cd <项目根> && ./run.sh alert >/dev/null || 通知值班
