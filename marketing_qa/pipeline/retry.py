@@ -1,6 +1,6 @@
-"""阶段 3：对 ERROR 明细做有限轮重分析（原 retry_on_error 的工程化版本）。
+"""阶段 3：对 ERROR 明细做有限轮重分析。
 
-- 轮数与间隔来自 ``MQ_RETRY_ROUNDS`` / ``MQ_RETRY_INTERVAL_SECONDS``，不再硬编码；
+- 轮数与间隔来自 ``MQ_RETRY_ROUNDS`` / ``MQ_RETRY_INTERVAL_SECONDS``；
 - 每轮把成功行原子追加到主产物、剩余行原子写回 ERROR（ERROR_BAK 轮转）；
 - 与阶段 2 共用提示词注册中心、模型客户端与跨进程配额，不重复构造会话黑魔法；
 - 主产物追加采用「读旧内容 + 新行 → .part → os.replace」，仍是原子语义。

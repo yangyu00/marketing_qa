@@ -29,7 +29,7 @@ PLATFORM_SETTING_DEFAULTS: Mapping = {
     "retention_dry_run": False,
     # 故障保护：空质检结果占比超过该比例即判批次失败、不回传
     "max_empty_qa_ratio": 0.2,
-    # 错误行重分析：轮数与轮内间隔（原项目硬编码 3 轮 / 30 秒）
+    # 错误行重分析：轮数与每轮前的等待秒数
     "retry_rounds": 3,
     "retry_interval_seconds": 30,
     # ---- 可观测性与取消收尾 ----

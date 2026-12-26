@@ -1,10 +1,6 @@
 # marketing_qa · 营销策略质检批处理平台（工程化 1.0.0）
 
-营业厅通话文本的营销策略质检批处理服务。原项目是「古法编程」脚本集：配置散落在
-`config.py` 的多个字典里、提示词靠 `pkgutil` + `abs_import` 动态加载、任务函数吞异常、
-SFTP 与模型 IO 直接写在任务里、无原子写 / 无锁 / 无状态 / 无测试 / 无容器规范。
-本版本参考 `ai_comment` 仓库的分层与契约口径完成工程化重构，**业务语义与提示词文案
-逐字保持不变**。
+营业厅通话文本的营销策略质检批处理服务。
 
 一句话链路：每日 01:05 唤起、+300s 触发 → SFTP 拉取当天唯一 `F09243.AVL` → 按 38 列
 定长 TSV 重组字段内换行 → 按第一列前 3 位选提示词包逐条调用大模型 → 宽松解析 JSON
@@ -20,12 +16,12 @@ SFTP 与模型 IO 直接写在任务里、无原子写 / 无锁 / 无状态 / �
 | 项 | 现状 |
 |---|---|
 | 分层 | 平台层 `common / config / contract / prompts / pipeline / runtime / clients` 七层 + `profiles/marketing/` 业务线；`common` 提供共用原子 IO，`pipeline` 与 `runtime` 只向下依赖 |
-| 业务线 | `profiles/marketing/` 持有提示词文案、38 列契约与差异补丁；注册表 `_PROFILE_BUILDERS` 保留扩展位，`config` 层不反向依赖 `profiles` |
+| 业务线 | `profiles/marketing/` 持有提示词文案、38 列契约与差异补丁；注册表 `_PROFILE_BUILDERS` 保留扩展位，`config/settings.py` 从 `profiles` 取业务线注册表与差异补丁，`profiles` 不反向依赖 `config` |
 | 配置 | dataclass 字段默认值直接引用 `config/defaults.py` 的 `PLATFORM_SETTING_DEFAULTS` 单源；业务差异由 `SETTING_DEFAULTS` 补丁给出；命名/调度等契约键不可被同名环境变量覆盖；无全局单例，实例由 `cli` 显式下传 |
 | 项目根 | `MQ_PROJECT_ROOT` 显式指定优先，否则为模块导入时工作目录（`Path.cwd()`）；容器 `-w /app`，裸机在项目根运行 |
 | 依赖 | `requirements.txt` 为唯一事实源，精确锁定 `aiohttp==3.13.5` / `paramiko==3.5.1`；TSV 读取只用标准库，`pyproject.toml` 动态读取依赖与版本；镜像只装依赖，源码由 `-v <项目根>:/app` 挂卷提供 |
 | 数据契约 | `contract/` 只管空值口径、宽松 JSON 解析、质检输入输出基类与定长字段 TSV 读取；列数与结果列由 `profiles/marketing/columns.py` 及 `contract/qa_io.py` 声明 |
-| 提示词 | 平台 `prompts/` 只留 `PromptPackage` / `PromptRegistry` 抽象；五套 `qa01/qa03/qa05/qa06/qa07` 文案冻结在 `profiles/marketing/text/`，注册与映射在 `packages.py` 静态完成，不再 `importlib.reload` |
+| 提示词 | 平台 `prompts/` 只留 `PromptPackage` / `PromptRegistry` 抽象；五套 `qa01/qa03/qa05/qa06/qa07` 文案冻结在 `profiles/marketing/text/`，注册与映射在 `packages.py` 静态完成 |
 | 原子性 | 输入 / 主产物 / ERROR / SKIP / ERROR_BAK 均用带 PID 的 `.part` 原子写，远端回传也用 `.part + rename`；并发实例不互覆盖，异常均清理半成品 |
 | 客户端 | `clients/` 集中外部 IO；paramiko 连接/信道带超时且异常分型（认证/参数/信道类快速失败，DNS 抖动、超时、拒连、文件未就绪可重试），aiohttp 整批次复用会话，按 `MQ_MODEL_CONCURRENCY` 限流、分块级取一次 `output/` 下 token 文件的跨进程配额 |
 | 调度 | `runtime/scheduler.py` 顺序调度；`cli.run_all_scheduled` 用 `asyncio.gather` 并行常驻全部启用业务线，每线由 `_supervise_profile` 单独监督；锁按业务线隔离 |
@@ -43,8 +39,8 @@ SFTP 与模型 IO 直接写在任务里、无原子写 / 无锁 / 无状态 / �
 输入是 **38 列定长 TSV（`.AVL`，无表头、无引号）**：前 7 列是基础字段
 （质检类型 / 通话日期 / 用户号码 / 地市名称 / 通话流水号 / 坐席文本 / 客户文本），
 后 31 列是扩展槽。字段内可能出现换行符，物理行数远多于逻辑记录数，由
-`contract/avl_reader.py` 按 `num_fields=38` 重组（与旧实现在真实 AVL 的 2638 行上
-逐行等价）。空值记号 `\N` / `NULL` / `null` 统一归一为空串，不做 pandas NA 推断。
+`contract/avl_reader.py` 按 `num_fields=38` 重组。空值记号 `\N` / `NULL` / `null`
+统一归一为空串，不做 NA 推断、不改类型。
 
 | 输出列 | 内容 |
 |---|---|
@@ -53,7 +49,15 @@ SFTP 与模型 IO 直接写在任务里、无原子写 / 无锁 / 无状态 / �
 | 8 | `result_time`，质检完成时间 |
 | 9–38 | `res_1` … `res_30`，由各提示词包的 `mirror_dict` 从模型 JSON 键映射而来 |
 
-提示词包键 = 第一列前 3 位（与原 `str(row[1])[:3]` 等价），由
+契约层键名与顺序（`contract/qa_io.py` 与 `profiles/marketing/columns.py`）：输入基础字段
+`BASE_INPUT_FIELDS` = `type_ / op_time / product_no / city_name / flow_num / seat_text /
+user_text`（7 列），其余 31 列为扩展槽，由「从末尾计数」的槽位映射取值，
+`INPUT_COLUMN_COUNT = 38`；输出 `OUTPUT_FIELDS` = `type_ / time / product_no /
+city_name / flow_num / seat_text / user_text / result_time`（8 列）+ `res_1` …
+`res_30`（`MAX_RES_FIELDS = 30`），`OUTPUT_COLUMN_COUNT = len(OUTPUT_FIELDS)` = 38，
+TSV 无表头、无引号。
+
+提示词包键 = 第一列前 3 位，由
 `profiles/marketing/__init__.py::prompt_key` 给出；注册中心覆盖 9 个类型：
 
 | 包 | 类型 | 模型 JSON 键 → 结果列 | 输入扩展槽 |
@@ -97,7 +101,7 @@ SFTP 与模型 IO 直接写在任务里、无原子写 / 无锁 / 无状态 / �
 ```
 .
 ├── pyproject.toml / requirements.txt # 依赖唯一事实源（精确锁定）；版本读 __version__
-├── .env                            # 本交付包附带的实配（值来自原 config.py，见第 4 节）
+├── .env                            # 本交付包附带的实配
 ├── .env.example                    # 唯一部署模板（占位值）
 ├── .env.full.example               # 全量可覆盖项参考清单（契约键一律注释化）
 ├── .gitignore / .dockerignore       # 忽略 .idea/、inbox/、output/、日志与 .part/.tmp
@@ -141,9 +145,8 @@ Settings.from_env(profile=...) → validate`。进程环境变量优先于 `.env
 补跑；容器常驻部署用 `MARKETING_QA_ENV_FILE` 指定自定义路径，`run.sh` 会把它注入 `-e`，
 使 HEALTHCHECK 短命进程与 CLI 读到同一份状态目录口径。
 
-**`.env` 实配随本交付包附带**（键前缀为 `MQ_`，与参考仓库 `AC_` 口径一一对应）：
-8 个生效键与 `.env.example` 完全同构，值取自原 `config.py` 的
-`sftp_connect_config` 与 `llm_config`；`.dockerignore` 排除它，不进镜像；
+**`.env` 实配随本交付包附带**（键前缀为 `MQ_`）：
+8 个生效键与 `.env.example` 完全同构；`.dockerignore` 排除它，不进镜像；
 `.env.example` 仍是唯一部署模板，`.env.full.example` 只用于查阅键口径，**不要整体
 cp 成 `.env`**（契约键会触发拒绝）。
 
@@ -235,28 +238,7 @@ SFTP 连接超时（连接 / banner / 认证 30s、信道 60s）是 `clients/sft
 `/ftpdata2/data_reverse/wangsi`。名字与惰性构造器统一登记在
 `profiles/__init__.py::_PROFILE_BUILDERS`，`PROFILE_NAMES` 由注册表派生。
 
-原 `config.py` 的逐项落位见 `.env` 末尾的「取值来源存档」注释：未被引用的
-`mysql_config`、两套注释掉的备选 `llm_config` 已删除；`REQUEST_INTERVAL=2` 由
-`MQ_MODEL_CONCURRENCY` 信号量限流替代；`ERROR_RETRIES=2`（原值未被使用）落到
-`MQ_RETRY_ROUNDS=3`；`INTERVAL_DAY=0` 由按日文件名契约表达；本地目录
-`avl_origin/` 统一为 `inbox/`。
-
 ---
-
-## 5. 相对原项目的工程化改造
-
-| 原项目问题 | 本版本做法 |
-|---|---|
-| `config.py` 里 5 个字典、凭据硬编码、注释掉的备选模型配置 | `config/defaults.py` + `SETTING_DEFAULTS` 差异补丁 + `.env` 三层单源，凭据只在 `.env` |
-| `sys.path.append` / `abs_import` / `pkgutil` 动态导入 + `importlib.reload(prompts)` | `PromptPackage` / `PromptRegistry` 静态注册，文案与契约分文件 |
-| pandas 读取造成 `nan`、数字串被推断、裸 `except:` 吞异常 | 标准库定长 TSV 重组 + 空值归一化，异常按类型分型上抛 |
-| 任务函数直接 `print`、日志格式各异 | `logging_conf` 唯一格式定义，logger 分级 |
-| `sftp.get` 直接写正式名，失败留下空文件被下游读取 | `.part` 原子下载 / 写出 / 回传 + rename，取消检查 |
-| 无跨进程锁、无状态文件、常驻失败静默 | fcntl 锁按业务线隔离、`.batch.<线>.status` 心跳与连续失败计数、HEALTHCHECK |
-| 模型请求每次新建 `ClientSession`、`request_delay*i` 错峰 | 批次级复用会话 + 信号量 + 跨进程 token 配额 |
-| 重试 3 轮 / 30 秒硬编码，ERROR_BAK 直接 `os.rename` | `MQ_RETRY_ROUNDS` / `MQ_RETRY_INTERVAL_SECONDS` 配置化，全链路原子写 |
-| 输出文件可能 0 字节也继续回传 | 结果行数 / 空结果比例校验，失败不落正式产物、不回传 |
-| 无保留期、无容器规范、无测试 | retention 清理、Dockerfile + run.sh + HEALTHCHECK、全离线 unittest 套件 |
 
 ---
 

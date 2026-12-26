@@ -253,7 +253,7 @@ else
     if [[ -t 0 ]]; then DOCKER_ARGS+=(-t); fi
 fi
 
-# ---- 启动回显（与上面的实际落位一一对应）----
+# ---- 启动回显 ----
 echo "模式 : $MODE"
 echo "容器 : $ACTIVE_CONTAINER_NAME"
 echo "镜像 : $IMAGE (--pull=$PULL_POLICY，规范化引用名)"

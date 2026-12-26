@@ -1,4 +1,4 @@
-# marketing_qa 标准 Dockerfile（联网 + daemon 直接 build）
+# marketing_qa Dockerfile
 # 依赖层单独成层、源码层在后；运行期 -v <项目根>:/app 挂卷覆盖源码层。
 # 无 HTTP server / 无监听端口，故不写 EXPOSE，也不做 -p 映射。
 FROM python:3.12-slim
@@ -19,7 +19,6 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt \
 
 # ---- 源码层（在依赖层之后）----
 # .dockerignore 已排除 .env/.env.*（保留 .env.example）、IDE/VCS/缓存/本地产物。
-# 运行期仍以 -v <项目根>:/app 挂卷覆盖本层，容器内以宿主机源码为准。
 COPY . /app
 
 ENV PYTHONUNBUFFERED=1 \

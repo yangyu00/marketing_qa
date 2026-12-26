@@ -5,8 +5,6 @@ marketing_qa 容器运行说明（run.sh 使用手册）
 ------------------------
   本文只讲 run.sh 怎么跑：运行方式、模式、环境变量、端口/挂载口径、
   容器命名与日志、清理、启动后自检与运行参数验证。
-  部署镜像与配置参数的唯一事实源是本次工程化交付包内的文件；
-  具体参数（Cmd、WorkingDir、挂载、环境变量、模式）均以包体内文件为准。
 
   项目性质：Python >= 3.11 的批处理常驻服务，入口 python3 -m marketing_qa，
   常驻同时调度全部启用业务线（默认 marketing 一条）。
@@ -36,7 +34,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
 
 2. 准备配置
 -----------
-  * 本交付包按要求自带 .env 实配（8 个生效键，值来自原 config.py）；
+  * 本交付包按要求自带 .env 实配（8 个生效键）；
     .env 不进镜像（.dockerignore 排除），运行时随项目根挂卷提供。
     部署模板 .env.example 只给占位键，.env.full.example 是全量键口径清单。
     必填 6 项凭据（缺失时配置校验返回退出码 2）：
@@ -141,6 +139,11 @@ marketing_qa 容器运行说明（run.sh 使用手册）
       ./run.sh once 2026-12-24 --profile marketing --spec 2   # 只跑生成阶段
       ./run.sh exec python3 -m marketing_qa.runtime.healthcheck
       python3 scripts/alert_status.py    # 按状态文件输出告警
+
+  验收成功信号：`./run.sh test` / `python3 -m unittest discover -s tests -v`
+  以退出码 0 结束；`./run.sh check` 打印「配置自检通过」且退出码 0；
+  `./run.sh exec python3 -m marketing_qa.runtime.healthcheck` 打印
+  `healthcheck: healthy - ...` 且退出码 0。
 
 
 7. 参数速查

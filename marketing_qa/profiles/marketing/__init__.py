@@ -15,7 +15,7 @@ PROFILE_NAME = "marketing"
 
 
 def prompt_key(values: list) -> str:
-    """身份标识在第一列，取前 3 位作为提示词包键（与原 str(row[1])[:3] 等价）。"""
+    """身份标识在第一列，取前 3 位作为提示词包键。"""
     return str(values[0])[:3]
 
 

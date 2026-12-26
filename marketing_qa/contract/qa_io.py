@@ -1,7 +1,6 @@
 """质检输入 / 输出行的公共实现（平台契约层，不含任何业务文案）。
 
-原项目的 QaInputBase / QaOutputBase 与提示词包通过 ``abs_import`` 动态加载、
-靠 ``*res`` 位置取扩展槽；这里改成显式的值列表 + 声明式槽位映射：
+实现为显式的值列表 + 声明式槽位映射：
 
 * ``QaInput`` 持有归一化后的 38 列原始值，按名字提供模板占位符取值；
 * ``QaOutput`` 固定 8 个基础列 + 30 个 ``res_N`` 结果列，按 mirror_dict 把
@@ -67,7 +66,7 @@ class QaOutput:
         self.product_no = qa_input.base("product_no")
         self.city_name = qa_input.base("city_name")
         self.flow_num = qa_input.base("flow_num")
-        # 原实现刻意不透传长文本，避免下游定长解析被对话文本里的换行/Tab 破坏
+        # 坐席与客户文本刻意不透传，避免下游定长解析被对话文本里的换行/Tab 破坏
         self.seat_text = ""
         self.user_text = ""
         self.result_time = datetime.now()

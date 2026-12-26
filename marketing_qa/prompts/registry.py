@@ -1,4 +1,4 @@
-"""提示词包注册中心：静态注册，无 pkgutil 动态导入 / importlib.reload。"""
+"""提示词包注册中心：静态注册。"""
 
 from __future__ import annotations
 

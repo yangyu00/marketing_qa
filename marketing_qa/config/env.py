@@ -3,8 +3,9 @@
 规则：
 - 默认读取项目根（启动工作目录）下的 .env；文件不存在时静默跳过。
 - 路径唯一解析点 ``env_file_path()``：``MARKETING_QA_ENV_FILE`` 指定时优先，
-  否则用 ``DEFAULT_ENV_PATH``。CLI 的 ``--env-file`` 会把解析结果写回该环境键，
-  HEALTHCHECK 短命进程也读同一个键，两条链路不会各自猜一份路径。
+  否则用 ``DEFAULT_ENV_PATH``。CLI 的 ``--env-file`` 只作用于当前 CLI 进程，
+  不写回该环境键；容器常驻部署由 ``run.sh`` 注入 ``-e MARKETING_QA_ENV_FILE``，
+  使 CLI 与 HEALTHCHECK 短命进程读到同一份路径。
 - 支持 # 注释、空行、可选的 export 前缀、单/双引号包裹的值。
 - 只补齐「当前进程尚未设置」的变量：真实环境变量始终优先。
 - 日志只记录键名，不打印任何值。
