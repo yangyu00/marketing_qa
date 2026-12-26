@@ -1,8 +1,7 @@
 """业务线（Profile）：把不同批次作业的差异收敛到一处，供 config 层投影。
 
-当前只有一条平级业务线 ``marketing``（营销策略质检），但注册表机制保留：
-新增业务线只需在 ``marketing_qa/profiles/<name>/`` 下给出契约、提示词包与
-``build_profile()``，再在 ``_PROFILE_BUILDERS`` 登记一行。
+当前仅 ``marketing``（营销策略质检）一条业务线，不预留多业务线扩展；
+``_PROFILE_BUILDERS`` 只用于把业务差异收敛到一处，不做扩展位承诺。
 
 差异集中在四处：提示词包与「行 → 包键」映射、文件名内 14 位时间戳规则、
 输入 / 输出后缀、一组 ``SETTING_DEFAULTS`` 差异补丁。平台公共默认集中在

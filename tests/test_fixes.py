@@ -49,27 +49,43 @@ class BudgetTest(unittest.TestCase):
                            + budget.FINISH_MARGIN_SECONDS)
         self.assertLess(fetch, 8 * 3600 + 600)
 
-    def test_monthly_cycle_is_also_bounded(self):
-        import dataclasses
-        s = dataclasses.replace(Settings.default(), update_day_of_month=15)
-        self.assertLessEqual(budget.batch_budget(s), s.schedule_cycle_seconds())
-        self.assertLessEqual(budget.fetch_budget(s, budget.batch_budget(s)),
-                             s.schedule_cycle_seconds() / 3)
+    def test_effective_fetch_retries_matches_window(self):
+        s = Settings.default()
+        cap = budget.batch_budget(s)
+        retries = budget.effective_fetch_retries(s, cap)
+        self.assertLess(retries, s.retry_times)
+        self.assertLessEqual(retries * s.interval_seconds, budget.fetch_budget(s, cap))
+        self.assertEqual(retries, int(budget.fetch_budget(s, cap) // s.interval_seconds))
+
+    def test_execute_batch_uses_effective_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = _settings(Path(tmp))
+            seen = {}
+
+            async def fake_scheduler(scheduler, cfg):
+                seen["cfg"] = cfg
+
+            with patch.object(batch, "run_scheduler", fake_scheduler):
+                asyncio.run(batch.execute_batch(
+                    s, datetime(2026, 12, 24), strict=True,
+                    status_owner=batch_status.STATUS_OWNER_ONCE,
+                    observe=False, cleanup_after=False))
+            self.assertEqual(seen["cfg"]["RETRY_TIMES"],
+                             budget.effective_fetch_retries(s, budget.batch_budget(s)))
+            self.assertLess(seen["cfg"]["RETRY_TIMES"], s.retry_times)
 
 
 class CatchUpTest(unittest.TestCase):
-    def test_recent_due_daily_and_monthly(self):
+    def test_recent_due_daily(self):
         s = Settings.default()
         now = datetime(2026, 12, 26, 0, 30)  # 尚未到今日 01:05
         self.assertEqual(cli._recent_due(s, now), datetime(2026, 12, 25, 1, 5))
         now = datetime(2026, 12, 26, 2, 0)
         self.assertEqual(cli._recent_due(s, now), datetime(2026, 12, 26, 1, 5))
-        import dataclasses
-        monthly = dataclasses.replace(s, update_day_of_month=15)
-        self.assertEqual(cli._recent_due(monthly, datetime(2026, 12, 26, 2, 0)),
-                         datetime(2026, 12, 15, 1, 5))
-        self.assertEqual(cli._recent_due(monthly, datetime(2026, 12, 1, 2, 0)),
-                         datetime(2026, 11, 15, 1, 5))
+
+    def test_catch_up_horizon_follows_cycle(self):
+        self.assertEqual(cli.CATCH_UP_MAX_CYCLES, 3)
+        self.assertEqual(Settings.default().schedule_cycle_seconds(), 24 * 3600)
 
     def test_daily_missed_window_triggers_catch_up(self):
         with tempfile.TemporaryDirectory() as tmp:

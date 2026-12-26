@@ -36,5 +36,5 @@ HEALTHCHECK --interval=60s --timeout=20s --start-period=10s --retries=3 \
 # 非 root 属运行时参数，不写进镜像 config 的覆盖值。
 USER 0:0
 
-# 常驻启动同时调度全部启用业务线（MQ_PROFILES 默认 marketing）
+# 常驻启动运行 marketing 业务线（MQ_PROFILES 默认 marketing）
 CMD ["python3", "-m", "marketing_qa"]

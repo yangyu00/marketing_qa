@@ -147,6 +147,36 @@ class DocConsistencyTest(unittest.TestCase):
     def test_version_is_semver_like(self):
         self.assertRegex(__version__, r"^\d+\.\d+\.\d+$")
 
+    def test_referenced_files_exist(self):
+        """文档/CI 引用的路径必须真实存在，不能只靠关键词守卫。"""
+        for rel in ("Dockerfile", "run.sh", "requirements.txt", "pyproject.toml",
+                    "README.md", "how_to_run.txt", ".env.example",
+                    ".env.full.example", "REVISION",
+                    ".github/workflows/ci.yml", "scripts/alert_status.py"):
+            with self.subTest(path=rel):
+                self.assertTrue((ROOT / rel).is_file(), f"缺少 {rel}")
+
+    def test_no_ide_artifacts(self):
+        self.assertFalse((ROOT / ".idea").exists(), ".idea/ 不应随交付包提交")
+        self.assertFalse((ROOT / ".vscode").exists())
+
+    def test_no_monthly_schedule_wording(self):
+        """已收敛为每日调度，旧调度表述不得回流到实现或文档。"""
+        forbidden = ("update_day_of_month", "MQ_UPDATE_DAY_OF_MONTH",
+                     "CATCH_UP_MAX_LATE_SECONDS", "每月特定日", "日 / 月调度通用",
+                     "日/月线通用", "day_of_month", "月线")
+        targets = [ROOT / "README.md", ROOT / "how_to_run.txt",
+                   ROOT / ".env.full.example", ROOT / "run.sh",
+                   ROOT / ".github/workflows/ci.yml"]
+        targets += sorted((ROOT / "marketing_qa").rglob("*.py"))
+        targets += sorted(p for p in (ROOT / "tests").rglob("*.py")
+                          if p.name != "test_doc_consistency.py")
+        for path in targets:
+            text = path.read_text(encoding="utf-8")
+            for word in forbidden:
+                with self.subTest(path=path.name, word=word):
+                    self.assertNotIn(word, text, f"{path.name} 仍含旧调度表述 {word}")
+
 
 if __name__ == "__main__":
     unittest.main()

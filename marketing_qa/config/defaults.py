@@ -13,7 +13,6 @@ from typing import Mapping
 PLATFORM_SETTING_DEFAULTS: Mapping = {
     # ---- Settings 字段 ----
     "update_second": 0,
-    "update_day_of_month": None,
     "delay_second": 300,
     "batch_size": 5,
     "file_main_suffix": "csv",

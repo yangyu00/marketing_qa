@@ -26,7 +26,7 @@ from marketing_qa.pipeline.upload import sftp_put
 from . import lock as file_lock
 from . import model_quota
 from . import status as batch_status
-from .budget import batch_budget, fetch_budget
+from .budget import batch_budget, effective_fetch_retries, fetch_budget
 from .retention import TMP_MAX_AGE_SECONDS, cleanup
 from .scheduler import SequentialTaskScheduler
 
@@ -132,6 +132,7 @@ async def execute_batch(settings, trigger_time: datetime, *, spec: int = 0,
         cancel_event = threading.Event()
         heartbeat_task: asyncio.Task | None = None
         timed_out = False
+        cancelled = False
         try:
             if observe:
                 batch_status.record_start(settings, owner=status_owner)
@@ -144,6 +145,9 @@ async def execute_batch(settings, trigger_time: datetime, *, spec: int = 0,
             scheduler = SequentialTaskScheduler()
             tasks, cfg = task_pipeline(settings, trigger_time, cancel_event,
                                        fetch_deadline)
+            # 唯一生效轮询口径：名义 RETRY_TIMES 仅作理论容量对照，这里按批次预算
+            # 截断，让 sftp_get 的日志分母与 FETCH_DEADLINE 一致；cfg 被四个任务共享。
+            cfg["RETRY_TIMES"] = effective_fetch_retries(settings, max_seconds)
             if spec:
                 tasks = [tasks[spec - 1]]
             scheduler.create_batch(tasks=tasks, trigger_time=trigger_time)
@@ -157,6 +161,7 @@ async def execute_batch(settings, trigger_time: datetime, *, spec: int = 0,
                         settings, "failure", f"批次超期: {exc}", owner=status_owner)
                 raise
             except asyncio.CancelledError:
+                cancelled = True
                 # 进程收到 SIGTERM/SIGINT 或外层取消：状态分片不能停在 phase=running
                 if observe:
                     batch_status.record_result(
@@ -173,7 +178,7 @@ async def execute_batch(settings, trigger_time: datetime, *, spec: int = 0,
                     batch_status.record_result(settings, "success",
                                                owner=status_owner)
         finally:
-            # 先置位取消：wait_for 超时后残留的同步 IO 与回传落正式名都据此中止
+            # 先置位取消：wait_for 超时/外层取消后残留的同步 IO 与回传落正式名都据此中止
             cancel_event.set()
             if heartbeat_task is not None:
                 heartbeat_task.cancel()
@@ -190,7 +195,7 @@ async def execute_batch(settings, trigger_time: datetime, *, spec: int = 0,
                     )
                 except Exception as exc:
                     logger.warning("[%s] 批次收尾清理失败: %s", settings.profile, exc)
-            if timed_out and settings.cancel_grace_seconds:
+            if (timed_out or cancelled) and settings.cancel_grace_seconds:
                 try:
                     await asyncio.sleep(settings.cancel_grace_seconds)
                 except asyncio.CancelledError:

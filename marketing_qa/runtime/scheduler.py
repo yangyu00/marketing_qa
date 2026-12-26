@@ -7,14 +7,13 @@
 from __future__ import annotations
 
 import asyncio
-import calendar
 import functools
 import inspect
 import logging
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Callable, Optional
+from typing import Callable
 
 from marketing_qa.common.wallclock import wait_until_wall_clock
 
@@ -92,10 +91,9 @@ async def _wait_with_heartbeat(next_run: datetime, heartbeat: Callable,
 
 
 def schedule_at(hour: int, minute: int = 0, second: int = 0,
-                day_of_month: Optional[int] = None,
                 heartbeat: Callable | None = None,
                 heartbeat_interval: float = 0):
-    """异步定时任务装饰器：每天或每月特定日唤起，异常上抛不吞没。"""
+    """异步定时任务装饰器：每天固定时刻唤起，异常上抛不吞没。"""
 
     def decorator(func: Callable):
         if not inspect.iscoroutinefunction(func):
@@ -107,23 +105,9 @@ def schedule_at(hour: int, minute: int = 0, second: int = 0,
                 now = datetime.now()
                 logger.info(" ===================== %s ===================== ",
                             now.strftime("%Y-%m-%d %H:%M:%S"))
-                if day_of_month is None:
-                    next_run = datetime(now.year, now.month, now.day, hour, minute, second)
-                    if now >= next_run:
-                        next_run += timedelta(days=1)
-                else:
-                    def get_valid_day(year: int, month: int, target_day: int) -> int:
-                        _, last_day = calendar.monthrange(year, month)
-                        return min(target_day, last_day)
-
-                    valid_day = get_valid_day(now.year, now.month, day_of_month)
-                    next_run = datetime(now.year, now.month, valid_day, hour, minute, second)
-                    if now >= next_run:
-                        next_year = now.year + 1 if now.month == 12 else now.year
-                        next_month = 1 if now.month == 12 else now.month + 1
-                        next_valid_day = get_valid_day(next_year, next_month, day_of_month)
-                        next_run = datetime(next_year, next_month, next_valid_day,
-                                            hour, minute, second)
+                next_run = datetime(now.year, now.month, now.day, hour, minute, second)
+                if now >= next_run:
+                    next_run += timedelta(days=1)
 
                 wait_seconds = (next_run - now).total_seconds()
                 if wait_seconds > 0:

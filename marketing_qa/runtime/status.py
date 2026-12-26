@@ -162,9 +162,42 @@ def configured_status_dirs(root: Path | None = None) -> list[Path]:
         for _ in resolve_profiles(env)))
 
 
-def collect_statuses(root: Path | None = None) -> list[Path]:
-    return sorted(path for directory in configured_status_dirs(root)
-                  for path in directory.glob(status_glob()))
+def _orphan_once_shard(path: Path, now: datetime) -> bool:
+    """补跑容器被强杀后残留的 once 分片：超过 2 个陈旧周期即视为孤儿。"""
+    if f".{STATUS_OWNER_ONCE}{STATUS_SUFFIX}" not in path.name:
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = data.get("heartbeat_at")
+        if not raw:
+            return True
+        age = (now - datetime.fromisoformat(raw)).total_seconds()
+        stale = float(data.get("stale_seconds", DEFAULT_STALE_SECONDS))
+        return age > max(stale * 2, 600)
+    except (OSError, ValueError, TypeError):
+        return True
+
+
+def collect_statuses(root: Path | None = None,
+                     now: datetime | None = None) -> list[Path]:
+    """HEALTHCHECK 与告警共用的分片枚举；顺带回收孤儿 once 分片。
+
+    补跑正常收尾会自行 remove_status；只有 OOM / docker kill 这类强杀才会留下
+    分片。若不回收，心跳陈旧后会让常驻容器被判 unhealthy 且持续告警。
+    """
+    now = now or datetime.now()
+    result: list[Path] = []
+    for directory in configured_status_dirs(root):
+        for path in sorted(directory.glob(status_glob())):
+            if _orphan_once_shard(path, now):
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    logger.warning("陈旧补跑状态分片清理失败（不影响批次）: %s: %s",
+                                   path.name, exc)
+                continue
+            result.append(path)
+    return result
 
 
 def status_alerts(root: Path | None = None, now: datetime | None = None,
@@ -176,7 +209,7 @@ def status_alerts(root: Path | None = None, now: datetime | None = None,
     """
     now = now or datetime.now()
     alerts: list[str] = []
-    for path in collect_statuses(root):
+    for path in collect_statuses(root, now):
         name = path.name
         try:
             data = json.loads(path.read_text(encoding="utf-8"))

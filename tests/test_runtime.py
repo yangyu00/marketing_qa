@@ -8,7 +8,7 @@ import logging
 import os
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -240,7 +240,6 @@ class QuotaTest(unittest.TestCase):
     def test_cross_process_quota_shape(self):
         with tempfile.TemporaryDirectory() as tmp:
             quota = model_quota.build(Path(tmp), 2)
-            self.assertEqual(quota._value, 2)
             if isinstance(quota, asyncio.Semaphore):
                 self.skipTest("平台无 fcntl")
 
@@ -251,6 +250,36 @@ class QuotaTest(unittest.TestCase):
 
             asyncio.run(run())
             self.assertTrue(list(Path(tmp).glob(".model_quota.*.token")))
+
+
+class OrphanShardTest(unittest.TestCase):
+    def test_orphan_once_shard_is_pruned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "output").mkdir()
+            now = datetime(2026, 12, 26, 12, 0, 0)
+            old = root / "output" / ".batch.marketing.once.status"
+            old.write_text(json.dumps({
+                "owner": "once", "heartbeat_at": now.isoformat(timespec="seconds"),
+                "stale_seconds": 300}), encoding="utf-8")
+            resident = root / "output" / ".batch.marketing.status"
+            resident.write_text(json.dumps({
+                "heartbeat_at": now.isoformat(timespec="seconds"),
+                "stale_seconds": 300}), encoding="utf-8")
+            paths = batch_status.collect_statuses(root, now + timedelta(seconds=3600))
+            self.assertFalse(old.exists())
+            self.assertEqual(paths, [resident])
+
+    def test_fresh_once_shard_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "output").mkdir()
+            now = datetime(2026, 12, 26, 12, 0, 0)
+            fresh = root / "output" / ".batch.marketing.once.status"
+            fresh.write_text(json.dumps({
+                "owner": "once", "heartbeat_at": now.isoformat(timespec="seconds"),
+                "stale_seconds": 300}), encoding="utf-8")
+            self.assertEqual(batch_status.collect_statuses(root, now), [fresh])
 
 
 class LoggingTest(unittest.TestCase):

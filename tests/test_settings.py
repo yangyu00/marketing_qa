@@ -22,6 +22,7 @@ class SettingsTest(unittest.TestCase):
         cases = [
             ("MQ_BATCH_SIZE", "0"),
             ("MQ_UPLOAD_RETRY_TIMES", "0"), ("MQ_MODEL_CONCURRENCY", "0"),
+            ("MQ_MODEL_CONCURRENCY", "101"),
             ("MQ_RETENTION_DAYS", "0"), ("MQ_MODEL_TIMEOUT_SECONDS", "0"),
             ("MQ_MODEL_MAX_RETRIES", "-1"), ("MQ_SFTP_PORT", "70000"),
             ("MQ_MAX_EMPTY_QA_RATIO", "1.5"), ("MQ_RETRY_ROUNDS", "-1"),
@@ -114,7 +115,7 @@ class SettingsTest(unittest.TestCase):
         declared = {spec.attr for spec in cfg._SETTINGS_FIELDS} | \
                    {f"model_{spec.attr}" for spec in cfg._MODEL_FIELDS} | \
                    {f"sftp_{spec.attr}" for spec in cfg._SFTP_FIELDS}
-        special = {"profile", "update_day_of_month", "type_ids", "local_input_dir",
+        special = {"profile", "type_ids", "local_input_dir",
                   "local_output_dir", "sftp", "model"}
         for f in dataclasses.fields(Settings):
             if f.name not in special:

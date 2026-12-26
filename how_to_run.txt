@@ -7,7 +7,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   容器命名与日志、清理、启动后自检与运行参数验证。
 
   项目性质：Python >= 3.11 的批处理常驻服务，入口 python3 -m marketing_qa，
-  常驻同时调度全部启用业务线（默认 marketing 一条）。
+  常驻运行 marketing 单条业务线，不预留多业务线扩展。
   无 HTTP server、无监听端口、无 HTTP 路由、无聚合型健康端点；
   容器健康检查由镜像 config 的 HEALTHCHECK 承担，探 PID 1 存活与状态心跳。
   「主要路由」在本项目等价于 CLI 路径与文件流水线：
@@ -78,7 +78,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
 
   模式（清单唯一事实源为 run.sh 的 MODES 数组，
   由 tests/test_doc_consistency.py 守卫 case 分支与本文同步）：
-    schedule/all    默认：后台启动常驻调度，同时运行全部启用业务线
+    schedule/all    默认：后台启动常驻调度，运行 marketing 业务线
     once YYYY-MM-DD 立即跑一次流水线，必带 --profile marketing，可加 --spec 1|2|3|4
     check           python3 -m marketing_qa --check 离线自检，可透传 --profile
     cli <参数...>    透传参数给 python3 -m marketing_qa
@@ -116,13 +116,17 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     <CONTAINER_NAME>-task-<时间戳>-<PID> 的独立名字，不占常驻容器名。
   * prepare_name：同名常驻容器 running 时拒绝启动（提示用 ./run.sh logs 或 stop）；
     exited 时先 archive_logs 再清理，然后继续启动。
-  * stop/rm 对 running 容器先执行 docker stop -t STOP_TIMEOUT（默认 30s）发 SIGTERM，
+  * stop/rm 对 running 容器先执行 docker stop -t STOP_TIMEOUT（默认 180s）发 SIGTERM，
+    该值应 >= 180s：clients/sftp_client.py 固定超时合计 150s（30+30+30+60），
+    paramiko 同步 IO 跑在 asyncio.to_thread 里不可取消，低于该值会强杀掉批次
+    finally；run.sh 对小于下限的值给出警告但不阻断。
     应用侧 cli._run_with_graceful_shutdown 把取消传播到批次：置取消事件、停心跳、
     跑收尾清理、释放 fcntl 锁，状态分片写 failure 而非停在 phase=running；
     等待结束后才 archive_logs 并 docker rm -f。不要用 docker kill 代替，
     否则 finally 收尾与远端 .part 清理都不执行。
-  * archive_logs 把 docker logs --timestamps 追加到挂载卷内持久文件
-    MQ_RUN_LOG（默认 <项目根>/output/run.log），容器删掉数据不丢；
+  * archive_logs 按 ${MQ_RUN_LOG}.since 游标只把上次归档以来的增量
+    docker logs --timestamps 追加到挂载卷内持久文件
+    MQ_RUN_LOG（默认 <项目根>/output/run.log），容器删掉数据不丢且不再重复堆积；
     每次归档头写入 image=<镜像引用> 与 commit=<SOURCE_REVISION>，因为镜像 tag
     不绑定源码版本，排障/回滚据此定位跑的是哪一版代码；
     SOURCE_REVISION 回落链为「显式环境变量 > git rev-parse > 项目根 REVISION 文件 > unknown」，
@@ -148,8 +152,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
 
 6. 进程结构与启动后自检
 ------------------------
-  * 常驻容器内 PID 1 为 python3 -m marketing_qa，同时调度全部启用业务线，
-    每条业务线独立监督、异常隔离；HEALTHCHECK 另起短命进程探 PID 1 与状态心跳。
+  * 常驻容器内 PID 1 为 python3 -m marketing_qa，运行 marketing 单条业务线，
+    由监督循环隔离异常；HEALTHCHECK 另起短命进程探 PID 1 与状态心跳。
   * HEALTHCHECK 指令为 --interval=60s --timeout=20s --start-period=10s --retries=3，
     执行 python3 -m marketing_qa.runtime.healthcheck：先核 PID 1 命令行，再按各线
     heartbeat_at 与 stale_seconds 判定，连续失败阈值由
@@ -168,7 +172,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     config/settings.py::resolve_local_dir，与写入侧唯一同源；显式 root 仅供自检 /
     告警脚本指定临时目录，不再为取一个目录构造整套 Settings。
   * 启动时启动补跑检测最近窗口产物缺失会按漏掉窗口的触发时刻自动补跑一次
-    （日/月线通用，MQ_CATCH_UP_ON_START 可关，进程内每线最多一次）；监督重启后不重复补跑。
+    （每日调度，MQ_CATCH_UP_ON_START 可关，进程内最多一次）；监督重启后不重复补跑。
+    调度固定每日一次；最多回看 3 个调度周期。
     回传阶段失败时主产物已落正式名，不重做生成，用 --once --spec 4 定点重传。
   * 自检与排障命令：
       ./run.sh check                     # 配置摘要（不创建目录、不连外部服务）
@@ -200,9 +205,10 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   CONTAINER_NAME=marketing_qa           WORKING_DIR=/app
   DETACH=1                             SECCOMP_OPT=unconfined
   TZ=Asia/Shanghai                     STARTUP_CHECK_SECONDS=3
-  STOP_TIMEOUT=30                      stop 时等待应用优雅收尾的秒数
+  STOP_TIMEOUT=180                     stop 时等待应用优雅收尾的秒数（>= 180s，见第 4 节）
   PULL_POLICY=never                    RESTART_POLICY=unless-stopped
   MQ_RUN_LOG=<项目根>/output/run.log  RUN_LOG_MAX_BYTES=20971520
+                               增量游标 <MQ_RUN_LOG>.since 自动维护，无需手工配置
   DOCKER_LOG_LIMIT=1                   DOCKER_LOG_MAX_SIZE=10m
   DOCKER_LOG_MAX_FILE=3
   MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD=0（默认关闭）
@@ -220,7 +226,9 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   * 启动即退出码 2：先看日志里的「配置错误」，多半是 6 项凭据缺失、
     契约键写进了 .env、或数值越界；用 ./run.sh check 复核摘要。
   * 取数长时间轮询：`F09243{YYYYMMDD}000000.AVL` 由上游放到远端目录，
-    sftp_get 按 600s 间隔最多 120 次；耗尽抛 SftpFetchError，
+    sftp_get 按 600s 间隔最多 32 次（由 5.33h 取数窗口派生，
+    MQ_RETRY_TIMES=120 仅作理论容量对照，./run.sh check 会打印生效轮询数）；
+    耗尽抛 SftpFetchError，
     常驻只重启本线，--once 以退出码 3 结束。
   * 质检结果大量为空：模型降级或解析失败的行完整写入 ERROR 明细，由
     retry_on_error 有限轮重分析；重分析收尾时占比仍超过 MQ_MAX_EMPTY_QA_RATIO 才
@@ -232,7 +240,12 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   * 产物没落正式名：检查 output/ 下是否有 .part 残留（1 小时内受保护），
     以及 .batch.marketing.lock 是否被另一实例持有（补跑会拒绝执行）。
   * 补跑期间看进展：output/.batch.marketing.once.status（补跑结束即移除）；
+    若被 OOM / docker kill 强杀，残留分片由 HEALTHCHECK 与 ./run.sh alert
+    在枚举状态分片时按孤儿规则自动回收，不会长期误报 unhealthy；
     回传 .part 名带 PID + 序号，put 中断 / 取消 / rename 失败都会在 finally 清理。
+  * 补跑容器被 OOM / docker kill 强杀后残留 .once.status：HEALTHCHECK 与
+    ./run.sh alert 枚举状态分片时会自动回收超过 2 个陈旧周期的孤儿分片，
+    不会把常驻容器误判为 unhealthy；
   * 批次失败 / 疑似漏跑：`./run.sh alert` 会打印连续失败、心跳陈旧并建议补跑；
     确认窗口日期后用 ./run.sh once <日期> --profile marketing 补跑，
     仅回传失败时用 ./run.sh once <日期> --profile marketing --spec 4。

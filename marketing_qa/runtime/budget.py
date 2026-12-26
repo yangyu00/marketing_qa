@@ -1,7 +1,8 @@
 """批次预算：把取数 / 回传 / 收尾的时间开销约束在调度周期内。
 
 纯函数，不依赖事件循环与全局状态，供 CLI 与单测共用。「取数窗口」被显式压到
-调度周期的一个固定比例，其余时间留给生成、重分析与回传。
+调度周期的一个固定比例，其余时间留给生成、重分析与回传；生效轮询次数由该
+窗口派生，名义 RETRY_TIMES 仅作理论容量对照。
 """
 
 from __future__ import annotations
@@ -56,6 +57,20 @@ def batch_budget(settings) -> float:
     cycle = settings.schedule_cycle_seconds()
     return min(compute_batch_budget(settings), cycle * MAX_CYCLE_RATIO,
                cycle - FINISH_MARGIN_SECONDS)
+
+
+def effective_fetch_retries(settings, max_seconds: float | None = None) -> int:
+    """生效轮询次数：把名义 RETRY_TIMES 截断到取数窗口能容纳的次数。
+
+    名义 ``retry_times × interval_seconds`` 只用于理论容量对照；实际由
+    ``FETCH_DEADLINE`` 截断后再轮询会打出「第 x/120 次」这类误导日志，
+    这里让 sftp_get 的日志分母与生效预算一致。
+    """
+    window = fetch_budget(settings, max_seconds)
+    interval = float(settings.interval_seconds)
+    if interval <= 0 or window <= 0:
+        return 0
+    return min(int(settings.retry_times), int(window // interval))
 
 
 def fetch_budget(settings, max_seconds: float | None = None) -> float:

@@ -58,7 +58,6 @@ class CrossProcessQuota:
                  acquire_timeout: float | None = None):
         self._directory = Path(directory)
         self._limit = max(1, int(limit))
-        self._value = self._limit
         self._name = (name or "").strip()
         self._poll_interval = poll_interval
         self._acquire_timeout = acquire_timeout

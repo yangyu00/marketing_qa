@@ -30,7 +30,7 @@ def check(root=_UNSET, now: datetime | None = None) -> tuple[bool, str]:
 
     root_arg = Path(root) if root is not _UNSET else None
     try:
-        statuses = collect_statuses(root_arg)
+        statuses = collect_statuses(root_arg, now)
     except Exception as exc:
         return False, f"状态目录解析失败: {exc}"
     if not statuses:

@@ -21,7 +21,10 @@ DOCKER_LOG_MAX_FILE="${DOCKER_LOG_MAX_FILE:-3}"
 RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 PULL_POLICY="${PULL_POLICY:-never}"   # 只用本地已 load 的引用，不回源 registry
 STARTUP_CHECK_SECONDS="${STARTUP_CHECK_SECONDS:-3}"
-STOP_TIMEOUT="${STOP_TIMEOUT:-30}"        # docker stop 等待应用优雅收尾的秒数
+STOP_TIMEOUT="${STOP_TIMEOUT:-180}"       # docker stop 等待应用优雅收尾的秒数
+# 下限口径：clients/sftp_client.py 固定超时合计 150s（30+30+30+60）+ 收尾窗口，
+# 同步 IO 跑在 asyncio.to_thread 里不可取消，低于该值会强杀掉批次 finally
+MIN_STOP_TIMEOUT=180
 # 源码版本回落链：显式 SOURCE_REVISION > git > REVISION 文件 > unknown
 # codeload/自包含归档不含 .git，REVISION 由发布流程写入，避免归档头出现 commit=unknown
 if [[ -z "${SOURCE_REVISION:-}" ]]; then
@@ -40,6 +43,10 @@ if ! [[ "$STOP_TIMEOUT" =~ ^[0-9]+$ ]]; then
     echo "错误: STOP_TIMEOUT 只能是非负整数，当前值 '$STOP_TIMEOUT'" >&2
     exit 2
 fi
+if (( STOP_TIMEOUT < MIN_STOP_TIMEOUT )); then
+    echo "警告: STOP_TIMEOUT=${STOP_TIMEOUT}s < ${MIN_STOP_TIMEOUT}s（SFTP 固定超时合计 150s + 收尾窗口），" \
+         "docker stop 可能强杀掉批次 finally" >&2
+fi
 if [[ -n "${DETACH:-}" ]]; then DETACH_EXPLICIT=1; else DETACH_EXPLICIT=0; fi
 DETACH="${DETACH:-1}"
 if [[ "$DETACH" != "0" && "$DETACH" != "1" ]]; then
@@ -57,17 +64,27 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+SINCE_FILE="${LOG_FILE}.since"
+
 archive_logs() {
     mkdir -p "$(dirname -- "$LOG_FILE")" 2>/dev/null || {
         echo "警告: 无法创建日志目录 $(dirname -- "$LOG_FILE")" >&2
         return 0
     }
+    # 只追加上次归档以来的增量：全量重复追加会在几次重启后顶满 20 MiB 归档
+    local since=""
+    if [[ -f "$SINCE_FILE" ]]; then
+        since="$(head -c 64 "$SINCE_FILE" | tr -d '\r\n')"
+    fi
+    local -a log_args=(--timestamps)
+    if [[ -n "$since" ]]; then log_args+=(--since "$since"); fi
     {
         printf '\n===== %s  container=%s image=%s commit=%s =====\n' \
             "$(date '+%Y-%m-%d %H:%M:%S %z')" "$ACTIVE_CONTAINER_NAME" \
             "$IMAGE" "$SOURCE_REVISION"
-        docker logs --timestamps "$ACTIVE_CONTAINER_NAME" 2>&1 || true
+        docker logs "${log_args[@]}" "$ACTIVE_CONTAINER_NAME" 2>&1 || true
     } >> "$LOG_FILE" || echo "警告: 日志归档写入失败: $LOG_FILE" >&2
+    date -u '+%Y-%m-%dT%H:%M:%SZ' > "$SINCE_FILE" 2>/dev/null || true
     trim_run_log
 }
 
@@ -110,7 +127,7 @@ usage() {
 用法: ./run.sh [--seccomp unconfined|0|<profile.json>] [模式] [参数...]
 
 模式（详见 how_to_run.txt 第 3/4/7 节；增删模式须同步改本 usage()）:
-  schedule/all        默认：后台启动常驻调度，同时运行全部启用业务线（MQ_PROFILES，默认 marketing）
+  schedule/all        默认：后台启动常驻调度，运行 marketing 业务线（MQ_PROFILES 默认 marketing）
   once YYYY-MM-DD     立即跑一次流水线（独立容器；必带 --profile marketing；可加 --spec 1|2|3|4）
   check               python3 -m marketing_qa --check 离线自检（独立容器，可透传 --profile）
   cli <参数...>        透传参数给 python3 -m marketing_qa（独立容器）
@@ -138,8 +155,10 @@ usage() {
   SECCOMP_OPT=unconfined        seccomp 设置，0 关闭 / 其它值换自定义 profile
   TZ=Asia/Shanghai              注入 -e TZ（调度与文件名日期按本地时间）
   STARTUP_CHECK_SECONDS=3       后台启动后的秒退检测等待秒数，0 = 关闭
-  STOP_TIMEOUT=30               stop 时 docker stop 等待优雅收尾的秒数
+  STOP_TIMEOUT=180              stop 时 docker stop 等待优雅收尾的秒数
+                                （应 >= 180 = SFTP 固定超时 150s + 收尾窗口）
   MQ_RUN_LOG=...                日志归档路径，默认 <项目根>/output/run.log（挂载卷内）
+                                （增量游标 <MQ_RUN_LOG>.since 同目录，自动维护）
   RUN_LOG_MAX_BYTES=20971520    归档日志上限，超过后只保留最近一半
   RESTART_POLICY=unless-stopped 长驻容器退出后的重启策略（no = 关闭）
   DOCKER_LOG_LIMIT=1            1=限制容器 json-file 日志；非 json-file 驱动设 0

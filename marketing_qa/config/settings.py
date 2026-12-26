@@ -76,6 +76,10 @@ class ConfigurationError(RuntimeError):
     """必需配置缺失或非法。"""
 
 
+# 模型并发上限：对齐 aiohttp 默认连接池 limit，并与 asyncio 默认线程池容量保持一致
+MAX_MODEL_CONCURRENCY = 100
+
+
 @dataclass(frozen=True)
 class SftpSettings:
     host: str = ""
@@ -105,7 +109,6 @@ class Settings:
     update_hour: int = 0
     update_minute: int = 0
     update_second: int = PLATFORM_SETTING_DEFAULTS["update_second"]
-    update_day_of_month: Optional[int] = PLATFORM_SETTING_DEFAULTS["update_day_of_month"]
     delay_second: int = PLATFORM_SETTING_DEFAULTS["delay_second"]
 
     type_ids: frozenset = frozenset()
@@ -129,7 +132,7 @@ class Settings:
     # 模型侧并发上限：与分块行数解耦
     model_concurrency: int = PLATFORM_SETTING_DEFAULTS["model_concurrency"]
 
-    # 启动时检测「最近窗口已过触发时刻但产物缺失」并立即补跑一次（日/月线通用）
+    # 启动时检测「最近窗口已过触发时刻但产物缺失」并立即补跑一次（每日调度）
     catch_up_on_start: bool = PLATFORM_SETTING_DEFAULTS["catch_up_on_start"]
 
     # 保留期清理
@@ -258,8 +261,8 @@ class Settings:
         ) + timedelta(seconds=self.delay_second)
 
     def schedule_cycle_seconds(self) -> int:
-        """两次唤起之间的保守间隔，供常驻批次的超期兜底使用。"""
-        return 24 * 3600 * (28 if self.update_day_of_month is not None else 1)
+        """两次唤起之间的间隔（每日调度固定 24h），供批次预算截断使用。"""
+        return 24 * 3600
 
     # ---- 构造与校验 ----
     @classmethod
@@ -306,13 +309,12 @@ class Settings:
         }
         values["profile"] = profile_name
 
-        # 以下四项不走 _EnvSpec 声明表；契约键取合并值，两个本地目录属平台级键
+        # 以下三项不走 _EnvSpec 声明表；契约键取合并值，两个本地目录属平台级键
         values["type_ids"] = defaults["type_ids"]
         values["local_input_dir"] = resolve_local_dir(
             e, "MQ_LOCAL_INPUT_DIR", base=project_root)
         values["local_output_dir"] = resolve_local_dir(
             e, "MQ_LOCAL_OUTPUT_DIR", base=project_root)
-        values["update_day_of_month"] = defaults["update_day_of_month"]
 
         values["sftp"] = SftpSettings(**sftp_values)
         values["model"] = ModelSettings(**model_values)
@@ -339,8 +341,6 @@ class Settings:
             raise ConfigurationError("MQ_UPDATE_HOUR 必须在 0~23 之间")
         if not 0 <= self.update_minute <= 59 or not 0 <= self.update_second <= 59:
             raise ConfigurationError("MQ_UPDATE_MINUTE / MQ_UPDATE_SECOND 必须在 0~59 之间")
-        if self.update_day_of_month is not None and not 1 <= self.update_day_of_month <= 31:
-            raise ConfigurationError("MQ_UPDATE_DAY_OF_MONTH 必须在 1~31 之间")
         if self.delay_second < 0:
             raise ConfigurationError("MQ_DELAY_SECOND 不能为负")
         if self.batch_size < 1:
@@ -357,8 +357,10 @@ class Settings:
             raise ConfigurationError("MQ_UPLOAD_RETRY_TIMES 必须大于等于 1")
         if self.upload_interval_seconds <= 0:
             raise ConfigurationError("MQ_UPLOAD_INTERVAL_SECONDS 必须大于 0")
-        if self.model_concurrency < 1:
-            raise ConfigurationError("MQ_MODEL_CONCURRENCY 必须大于等于 1")
+        if not 1 <= self.model_concurrency <= MAX_MODEL_CONCURRENCY:
+            raise ConfigurationError(
+                f"MQ_MODEL_CONCURRENCY 必须在 1~{MAX_MODEL_CONCURRENCY} 之间"
+                "（上限对齐 aiohttp 默认连接池，避免挤占默认线程池）")
         if self.retention_days < 1:
             raise ConfigurationError("MQ_RETENTION_DAYS 必须大于等于 1")
         if self.model.timeout_seconds <= 0:
@@ -443,7 +445,7 @@ _SFTP_FIELDS = (
 
 # ---- 业务线契约键：不允许被同名环境变量覆盖 ----
 _PROFILE_RESERVED_FIELDS = frozenset({
-    "update_hour", "update_minute", "update_second", "update_day_of_month",
+    "update_hour", "update_minute", "update_second",
     "delay_second", "input_prefix", "output_prefix_csv", "file_main_suffix",
     "input_suffix", "output_suffix", "type_ids", "remote_input_dir",
     "remote_output_dir", "interval_seconds", "retry_times",
@@ -451,7 +453,6 @@ _PROFILE_RESERVED_FIELDS = frozenset({
 
 _EXTRA_ENV_KEYS = {
     "type_ids": "MQ_TYPE_IDS",
-    "update_day_of_month": "MQ_UPDATE_DAY_OF_MONTH",
 }
 
 _KEY_BY_ATTR = {spec.attr: spec.key for spec in _SETTINGS_FIELDS}
@@ -464,8 +465,8 @@ _KEY_BY_ATTR.update(_EXTRA_ENV_KEYS)
 def contract_fields(profiles: tuple[str, ...] | None = None) -> frozenset:
     """业务线契约键集合（供 from_env、覆盖拒绝校验与文档自检复用）。
 
-    profiles=None 表示全部注册业务线（文档自检口径）；传入启用集合时只合并这些
-    线的差异补丁，避免新增业务线的补丁键被提升为所有线共同的契约键。
+    profiles=None 表示全部注册业务线（文档自检口径，当前即 marketing）；传入启用
+    集合时只合并这些线的差异补丁，与运行时口径一致。
     """
     keys = set(_PROFILE_RESERVED_FIELDS)
     for name in (PROFILE_NAMES if profiles is None else profiles):
@@ -508,10 +509,10 @@ _BOOL_VALUES = _TRUE_VALUES | _FALSE_VALUES
 
 
 def resolve_profiles(env: Optional[Mapping[str, str]] = None) -> tuple[str, ...]:
-    """解析常驻模式启用的业务线集合，默认全部注册业务线。
+    """解析常驻模式启用的业务线集合，当前默认 marketing。
 
-    ``MQ_PROFILES`` 逗号分隔，用于维护期临时停用某条业务线；未设置或为空时
-    返回 ``PROFILE_NAMES`` 全集。未知名字直接报配置错，不静默忽略。
+    ``MQ_PROFILES`` 逗号分隔，未设置或为空时返回 ``PROFILE_NAMES`` 全集；
+    未知名字直接报配置错，不静默忽略。
     """
     e = env if env is not None else os.environ
     raw = (e.get("MQ_PROFILES") or "").strip()

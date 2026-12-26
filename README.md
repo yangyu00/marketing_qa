@@ -16,23 +16,23 @@
 | 项 | 现状 |
 |---|---|
 | 分层 | 平台层 `common / config / contract / prompts / pipeline / runtime / clients` 七层 + `profiles/marketing/` 业务线；`common` 提供共用原子 IO 与墙上钟等待，`runtime/batch.py` 编排 `pipeline` 四阶段并承载统一批次链路，`pipeline` 不反向依赖 `runtime`，`common` 不反向引用任何上层 |
-| 业务线 | `profiles/marketing/` 持有提示词文案、38 列契约与差异补丁；注册表 `_PROFILE_BUILDERS` 保留扩展位，`config/settings.py` 从 `profiles` 取业务线注册表与差异补丁，`profiles` 不反向依赖 `config` |
+| 业务线 | 当前仅 `marketing` 一条，不预留多业务线扩展；`profiles/marketing/` 持有提示词文案、38 列契约与差异补丁，`config/settings.py` 从 `profiles` 取注册表与差异补丁，`profiles` 不反向依赖 `config` |
 | 配置 | dataclass 字段默认值直接引用 `config/defaults.py` 的 `PLATFORM_SETTING_DEFAULTS` 单源；业务差异由 `SETTING_DEFAULTS` 补丁给出；命名/调度等契约键不可被同名环境变量覆盖；无全局单例，实例由 `cli` 显式下传 |
 | 项目根 | `config/settings.py::_resolve_project_root()` 唯一解析点：`MQ_PROJECT_ROOT` > 含 `pyproject.toml` 的包根 > cwd；`--check` 会校验该根下确实存在项目布局，从外部目录启动不再静默偏移到别的 `.env` / `output` |
 | 依赖 | `requirements.txt` 为运行时依赖唯一事实源，精确锁定 `aiohttp==3.13.5` / `paramiko==3.5.1`；`pyproject.toml` 动态读取依赖与版本，并用 `[project.optional-dependencies].dev` 单独声明静态检查工具（`pip install -e '.[dev]'`）；TSV 读取只用标准库；镜像装依赖 + 一份 `marketing_qa/` 包副本（保证脱卷时 HEALTHCHECK 仍可运行），不含脚本/文档/样例/测试，运行期 `-v <项目根>:/app` 挂卷覆盖 `/app`，改代码无需重建镜像 |
 | 数据契约 | `contract/` 只管空值口径、宽松 JSON 解析、质检输入输出基类与定长字段 TSV 读取；列数与结果列由 `profiles/marketing/columns.py` 及 `contract/qa_io.py` 声明 |
 | 提示词 | 平台 `prompts/` 只留 `PromptPackage` / `PromptRegistry` 抽象；五套 `qa01/qa03/qa05/qa06/qa07` 文案冻结在 `profiles/marketing/text/`，注册与映射在 `packages.py` 静态完成 |
 | 原子性 | 输入 / 主产物 / ERROR / SKIP / ERROR_BAK 均用带 PID 的 `.part` 原子写，远端回传用带 PID + 序号的 `.part + rename`，任何未完成 rename 的路径都在 finally 清理；`QaOutput.__str__` 统一转义结果列中的 Tab / 换行 / 回车，保证输出恒为 38 列；并发实例不互覆盖 |
-| 客户端 | `clients/` 集中外部 IO；paramiko 连接/信道带超时且异常分型（认证/参数/信道类快速失败，DNS 抖动、超时、拒连、文件未就绪可重试），aiohttp 由批次入口建一次会话、生成与重分析跨阶段复用；**每条业务线**按 `MQ_MODEL_CONCURRENCY` 持有独立的一组 `output/` 下 token 文件，在每次请求取用（与 `BATCH_SIZE` 解耦），同线的常驻与补跑容器共享、不同线互不挤占；超时取消时用 shield 保证会话关闭 |
-| 调度 | `runtime/scheduler.py` 顺序执行（无堆排序 / 状态机）；`cli.run_all_scheduled` 用 `asyncio.gather` 并行常驻全部启用业务线，每线由 `_supervise_profile` 单独监督；锁与配额均按业务线隔离 |
+| 客户端 | `clients/` 集中外部 IO；paramiko 连接/信道带超时且异常分型（认证/参数/信道类快速失败，DNS 抖动、超时、拒连、文件未就绪可重试），aiohttp 由批次入口建一次会话、生成与重分析跨阶段复用；按 `MQ_MODEL_CONCURRENCY`（1~100）持有一组 `output/` 下 token 文件，在每次请求取用（与 `BATCH_SIZE` 解耦），常驻与补跑容器共享；超时取消时用 shield 保证会话关闭 |
+| 调度 | `runtime/scheduler.py` 顺序执行（无堆排序 / 状态机），固定每日唤起；`cli.run_all_scheduled` 启动单条业务线，由 `_supervise_profile` 监督；锁与配额按业务线名分片，仅为隔离常驻与补跑两个执行者 |
 | 批次执行口径 | `runtime/batch.py` 是常驻与 `--once` 的唯一批次入口：锁 → 取消事件 / 批次预算 / 取数截止时间 → 心跳与状态分片 → 顺序调度 → 会话关闭 → 收尾清理 → 释放锁；补跑用独立状态分片 `.batch.<线>.once.status`，收尾移除 |
-| 批次预算 | `runtime/budget.py` 纯函数单源：批次上限压在调度周期的 `MAX_CYCLE_RATIO`（2/3）内，取数窗口最多占上限 `FETCH_WINDOW_RATIO`（1/3），并单独为生成 / 重分析、回传与收尾预留时间，给下一轮唤起留出确定空隙 |
+| 批次预算 | `runtime/budget.py` 纯函数单源：批次上限压在调度周期的 `MAX_CYCLE_RATIO`（2/3）内，取数窗口最多占上限 `FETCH_WINDOW_RATIO`（1/3），生效轮询次数由窗口派生（名义 `MQ_RETRY_TIMES` 仅作理论容量对照），并单独为生成 / 重分析、回传与收尾预留时间 |
 | 磁盘有界 | 启动前 / `--cleanup-only` 由 `retention.cleanup_many()` 一次扫描覆盖全部命名契约（含 `_ERROR` / `_SKIP` / `_ERROR_BAK`），常驻每次批次结束后由 `cleanup()` 按线隔离执行；活跃 `.part/.tmp` 有 1 小时保护 |
 | 日志与退出码 | `runtime/logging_conf.py` 唯一格式定义处；0 成功、2 配置/连接错（沿 `BatchFailedError.cause` / `__cause__` 链判定）、3 运行失败（带 traceback）；常驻批次失败不退出进程，另由 `.batch.<线>.status` 暴露；SIGTERM/SIGINT 由 `cli._run_with_graceful_shutdown` 转成主任务取消，批次 finally 完成取消事件 / 心跳 / 清理 / 锁释放后才退出，状态写 failure 而非停在 running |
 | 回传重试 | `pipeline/upload.py` 与取数侧对称：认证/信道类快速失败，连接暂不可用与传输中断按 `MQ_UPLOAD_RETRY_TIMES` / `MQ_UPLOAD_INTERVAL_SECONDS` 重试；put 失败清理远端 `.part` |
 | 故障保护 | ERROR 明细由 `pipeline/retry.py` 按 `MQ_RETRY_ROUNDS` 有限轮重分析；收尾时若空结果占比仍超过 `MQ_MAX_EMPTY_QA_RATIO` 才判批次失败、不回传，主产物与 ERROR 明细保留，可用 `--spec 3` 继续重分析或 `--spec 4` 定点重传 |
-| 启动补跑 | 日 / 月调度通用：启动时检测「最近窗口已过触发时刻且产物缺失」立即补跑一次，用漏掉窗口的触发时刻而非「今天」（`MQ_CATCH_UP_ON_START` 可关），进程内每线最多一次，不引入 last_run 状态机 |
-| 测试 | `tests/` 全离线 unittest 回归套件，含注入假模型客户端的全链路回归、输出定长契约 / 解析回滚、按线配额、统一批次链路与状态分片守卫、墙上钟分片与本地 `.part` 唯一性、远端 `.part` 清理，以及文档 / 实现 / run.sh 模式清单口径一致性自检 |
+| 启动补跑 | 每日调度：启动时检测「最近窗口已过触发时刻且产物缺失」立即补跑一次，用漏掉窗口的触发时刻而非「今天」（`MQ_CATCH_UP_ON_START` 可关），进程内最多一次，不引入 last_run 状态机 |
+| 测试 | `tests/` 全离线 unittest 回归套件，含注入假模型客户端的全链路回归、输出定长契约 / 解析回滚、按线配额、统一批次链路与状态分片守卫、墙上钟分片与本地 `.part` 唯一性、远端 `.part` 清理，以及文档 / 实现 / run.sh 模式清单 / 被引用文件存在性的一致性自检 |
 
 ---
 
@@ -126,7 +126,7 @@ ERROR 明细，由重分析收尾守卫按空结果比例判定是否属于模�
     ├── config/                      # defaults.py、settings.py、env.py
     ├── contract/                    # normalize / json_payload / qa_io / avl_reader
     ├── prompts/                     # base.py（PromptPackage）、registry.py
-    ├── profiles/                    # 注册表 + marketing 业务线（text/ 五套冻结文案）
+    ├── profiles/                    # 单业务线 marketing（text/ 五套冻结文案）
     ├── common/                      # atomic_io.py（原子写/下载/取消判定）、wallclock.py（墙上钟分片等待）
     ├── pipeline/                    # fetch / generate / retry / upload +
     │                                # _batch_process.py（两阶段共用的分块处理）
@@ -208,9 +208,8 @@ cp 成 `.env`**（契约键会触发拒绝）。
 
 | 分组 | 键 | 默认 | 说明 |
 |---|---|---|---|
-| 业务线 | `MQ_PROFILES` | marketing | 逗号分隔启用集合；未设置/留空 = 全部注册业务线 |
+| 业务线 | `MQ_PROFILES` | marketing | 当前仅一条业务线，未设置/留空即 marketing |
 | 调度 | `MQ_UPDATE_HOUR` / `MQ_UPDATE_MINUTE` / `MQ_UPDATE_SECOND` | 1 / 5 / 0 | 每日唤起时刻 [契约] |
-| 调度 | `MQ_UPDATE_DAY_OF_MONTH` | 空 | 空=每天；1–31=每月特定日 [契约] |
 | 调度 | `MQ_DELAY_SECOND` | 300 | 批次触发时间 = 调度时刻 + 本值 [契约] |
 | 业务 | `MQ_TYPE_IDS` | 9 个类型 | 允许处理的身份标识集合，由提示词包注册键派生 [契约] |
 | 业务 | `MQ_BATCH_SIZE` | 5 | 模型并发分块行数 |
@@ -221,21 +220,20 @@ cp 成 `.env`**（契约键会触发拒绝）。
 | 目录 | `MQ_REMOTE_INPUT_DIR` / `MQ_REMOTE_OUTPUT_DIR` | `/ftpdata2/data_reverse/wangsi` | 远端取数 / 回传目录 [契约] |
 | 取数 | `MQ_INTERVAL_SECONDS` / `MQ_RETRY_TIMES` | 600 / 120 | 轮询间隔与重试次数 [契约] |
 | 回传 | `MQ_UPLOAD_RETRY_TIMES` / `MQ_UPLOAD_INTERVAL_SECONDS` | 3 / 60 | 回传侧重试次数与间隔；认证/信道类故障不重试 |
-| 并发 | `MQ_MODEL_CONCURRENCY` | 5 | 每线独立配额，token 文件按业务线名隔离（常驻+补跑同线共享，多线互不挤占） |
+| 并发 | `MQ_MODEL_CONCURRENCY` | 5 | 1~100，token 文件在 `output/` 下按业务线名隔离，常驻与补跑共享；上限对齐 aiohttp 默认连接池 |
 | 可观测 | `MQ_STATUS_HEARTBEAT_SECONDS` / `MQ_STATUS_STALE_SECONDS` | 60 / 300 | 批次/空闲心跳间隔 / 健康检查陈旧阈值；stale 必须大于心跳 |
 | 取消收尾 | `MQ_CANCEL_GRACE_SECONDS` | 5 | 批次取消后、释放跨进程锁前给残留 IO 的收尾窗口 |
 | 项目根 | `MQ_PROJECT_ROOT` | 含 `pyproject.toml` 的包根 | 回落到 cwd 仅在源码非标准布局时发生；`--check` 会校验项目布局；写在 `.env` 里不生效 |
-| 补跑 | `MQ_CATCH_UP_ON_START` | true | 日/月线通用：最近窗口已过触发时刻且产物缺失时补跑一次，每线每进程最多一次；触发时刻距今超过 3 天（CATCH_UP_MAX_LATE_SECONDS = 3×24×3600 秒）的窗口不再补跑 |
+| 补跑 | `MQ_CATCH_UP_ON_START` | true | 每日调度：最近窗口已过触发时刻且产物缺失时补跑一次，每进程最多一次；触发时刻距今超过 3 个调度周期（`CATCH_UP_MAX_CYCLES = 3`）的窗口不再补跑 |
 | 清理 | `MQ_RETENTION_DAYS` / `MQ_RETENTION_DRY_RUN` | 30 / false | 本地产物保留期与演练开关 |
 | 故障保护 | `MQ_MAX_EMPTY_QA_RATIO` | 0.2 | 重分析收尾后空结果占比仍超过该比例即判批次失败、不回传（产物保留）；0~1，设 1 可临时关闭 |
 | SFTP | `MQ_SFTP_PORT` | 22 | 端口（出站对端端口，非监听端口） |
 | 模型 | `MQ_MODEL_TEMPERATURE` / `MQ_MODEL_TIMEOUT_SECONDS` / `MQ_MODEL_MAX_RETRIES` | 0.5 / 120 / 3 | 请求参数与超时、退避重试次数 |
 
 取值范围与缺失行为：`validate()` 逐项限定 `MQ_UPDATE_HOUR 0~23`、
-`MQ_UPDATE_MINUTE / MQ_UPDATE_SECOND 0~59`、`MQ_UPDATE_DAY_OF_MONTH 空或 1~31`、
-`MQ_DELAY_SECOND ≥ 0`、`MQ_BATCH_SIZE ≥ 1`、`MQ_INTERVAL_SECONDS > 0`、
+`MQ_UPDATE_MINUTE / MQ_UPDATE_SECOND 0~59`、`MQ_DELAY_SECOND ≥ 0`、`MQ_BATCH_SIZE ≥ 1`、`MQ_INTERVAL_SECONDS > 0`、
 `MQ_RETRY_TIMES ≥ 0`、`MQ_UPLOAD_RETRY_TIMES ≥ 1`、`MQ_UPLOAD_INTERVAL_SECONDS > 0`、
-`MQ_MODEL_CONCURRENCY ≥ 1`、`MQ_RETENTION_DAYS ≥ 1`、`MQ_MODEL_TIMEOUT_SECONDS > 0`、
+`MQ_MODEL_CONCURRENCY 1~100`、`MQ_RETENTION_DAYS ≥ 1`、`MQ_MODEL_TIMEOUT_SECONDS > 0`、
 `MQ_MODEL_MAX_RETRIES ≥ 0`、`MQ_SFTP_PORT 1~65535`、`MQ_TYPE_IDS` 不能为空、
 `MQ_MAX_EMPTY_QA_RATIO 0~1`、命名前缀与实际生效后缀不能为空（避免清理正则退化）、
 `MQ_RETRY_ROUNDS ≥ 0`、`MQ_RETRY_INTERVAL_SECONDS ≥ 0`、
@@ -246,8 +244,10 @@ cp 成 `.env`**（契约键会触发拒绝）。
 `strict=False` 校验，不要求外部凭据；`--check` 只打印配置摘要，不创建目录、
 不做清理、不连外部服务。
 
-SFTP 连接超时（连接 / banner / 认证 30s、信道 60s）是 `clients/sftp_client.py`
-的固定常量，不占用新的环境变量。
+SFTP 连接超时（连接 / banner / 认证 30s、信道 60s，合计 150s）是 `clients/sftp_client.py`
+的固定常量，不占用新的环境变量。这些同步 IO 跑在 `asyncio.to_thread`，取消事件只能
+阻止后续落正式名、不能中断已启动的传输，故 `run.sh` 的 `STOP_TIMEOUT` 默认 180s，
+需不小于 150s 固定超时 + `MQ_CANCEL_GRACE_SECONDS` 收尾窗口。
 
 ### 业务线预设与启用集合
 
@@ -263,10 +263,10 @@ SFTP 连接超时（连接 / banner / 认证 30s、信道 60s）是 `clients/sft
 
 | 风险 | 兜底 |
 |---|---|
-| 上游晚到吃满整天 | `runtime/budget.py` 把批次上限压在调度周期的 2/3 内，取数窗口最多占上限 1/3，并单独预留生成 / 重分析、回传与收尾时间；到点未就绪抛 `SftpFetchError` |
+| 上游晚到吃满整天 | `runtime/budget.py` 把批次上限压在调度周期的 2/3 内（16h），取数窗口最多占上限 1/3（5.33h），生效轮询 32 次（名义 `MQ_RETRY_TIMES=120` 仅作理论容量对照），并单独预留生成 / 重分析、回传与收尾时间；到点未就绪抛 `SftpFetchError` |
 | 批次重叠 / 重复回传 | 进程内 `asyncio.Lock` + `output/.batch.<线>.lock` fcntl 排他；冲突时补跑拒绝执行、常驻跳过本次调度并写入失败状态 |
 | 补跑无截止 / 取消后仍回传 / 进展不可见 | 补跑与常驻共用 `runtime/batch.py`：同样有 `wait_for` 批次超时、取消事件（阻止同步 IO 与远端落正式名）、取数截止时间、心跳与收尾清理；状态写独立分片 `.batch.<线>.once.status`，HEALTHCHECK 与 `./run.sh alert` 可见，收尾移除不留陈旧告警 |
-| 崩溃 / 漏跑 | `_catch_up_if_missed` 在启动时检测最近窗口，用漏掉窗口的触发时刻补跑一次（`MQ_CATCH_UP_ON_START` 可关），进程内每线最多一次，监督重启后不重复补跑，不引入 last_run 状态机 |
+| 崩溃 / 漏跑 | `_catch_up_if_missed` 在启动时检测最近窗口，用漏掉窗口的触发时刻补跑一次（`MQ_CATCH_UP_ON_START` 可关），进程内最多一次，监督重启后不重复补跑，不引入 last_run 状态机 |
 | 批次失败但进程存活 | 结果写 `.batch.<线>.status`；编排层周期调用 `./run.sh alert`，连续失败即告警并建议补跑 |
 | 超时取消留下未关闭连接 | `runtime/batch.py::run_scheduler` 以 `asyncio.shield` 保证 `aclose()` 跑完，配合 `MQ_CANCEL_GRACE_SECONDS` 收尾窗口，常驻进程不累积 aiohttp 会话 |
 | 空闲心跳日志噪声 | 只有「本应到点的最后一片睡完仍未到目标时刻」才告警，普通分片静默；分片循环与告警判定统一在 `common/wallclock.py`，取数等待与调度空闲等待共用一份实现 |
@@ -274,11 +274,13 @@ SFTP 连接超时（连接 / banner / 认证 30s、信道 60s）是 `clients/sft
 | 等待配额无上限 / token 打开失败被当成请求失败 | `ModelQuotaTimeoutError` 按「模型超时 × 最大重试次数」给 `acquire` 设上限；`os.open` 异常单独记录并跳过该 token，不再混入客户端通用重试分支 |
 | 本地 `.part` 被超时残留线程与新一轮重试同时写 | `atomic_io.part_path()` 带 PID + 递增序号，与远端回传侧同口径；`tests/test_hardening.py` 守卫唯一性 |
 | 版本与运行代码对不上 | 镜像只装 `marketing_qa/` 包副本，运行代码始终由挂卷项目根提供；`run.sh` 归档日志头写入镜像引用与 `SOURCE_REVISION`，回落链为「显式环境变量 > `git rev-parse` > 项目根 `REVISION` 文件 > unknown」，无 `.git` 的 codeload/自包含归档由 `REVISION`（与 `__version__` 同源）兜底；一次性模式用 `--no-healthcheck` 关闭镜像级健康检查 |
-| 进程被外部杀掉留下半成品 | `run.sh stop` 先 `docker stop -t STOP_TIMEOUT` 发 SIGTERM，取消沿监督循环传到批次 finally：取消事件、收尾清理、`cancel_grace_seconds`、锁释放均执行完再归档日志与删容器；不要用 `docker kill` 绕过 |
-| 磁盘无界 | 启动前 / `--cleanup-only` 由 `cleanup_many` 一次扫描，常驻每批次按线清理；活跃 `.part/.tmp` 统一 1 小时保护；`run.log` 与容器 json-file 日志各自轮转 |
+| 进程被外部杀掉留下半成品 | `run.sh stop` 先 `docker stop -t STOP_TIMEOUT`（默认 180s）发 SIGTERM，取消沿监督循环传到批次 finally：取消事件、收尾清理、`cancel_grace_seconds`（超时/取消都生效）、锁释放均执行完再归档日志与删容器；不要用 `docker kill` 绕过 |
+| 补跑容器被强杀留下状态分片 | `.batch.<线>.once.status` 正常收尾自行移除；被 OOM / `docker kill` 强杀后残留超过 2 个陈旧周期即由 `runtime/status.py::collect_statuses` 判为孤儿并回收，HEALTHCHECK 与 `./run.sh alert` 不再误报 |
+| 磁盘无界 | 启动前 / `--cleanup-only` 由 `cleanup_many` 一次扫描，常驻每批次按线清理；活跃 `.part/.tmp` 统一 1 小时保护；`run.log` 按 `${LOG_FILE}.since` 游标增量归档并截断轮转，容器 json-file 日志独立轮转 |
 | 改动没人兜底 | `tests/` 全离线 unittest 回归（含 `tests/test_doc_consistency.py` 的文档/模式清单/忽略规则一致性守卫）、`--check` 自检，以及 `.github/workflows/ci.yml` 的最小 CI（回归 + `python -m ruff check .` + 配置自检） |
 
-回传阶段失败（主产物已落正式名）**不在**启动补跑范围内：由告警暴露后用
+调度固定为每日一次。回传阶段失败（主产物已落正式名）**不在**
+启动补跑范围内：由告警暴露后用
 `python3 -m marketing_qa --once <日期> --profile marketing --spec 4` 定点重传，
 避免重新生成并覆盖远端同名文件。
 
