@@ -1,0 +1,193 @@
+"""批次执行统一口径：``--once`` 与常驻共用同一条链路。
+
+锁 → 取消事件 / 批次预算 / 取数截止时间 → 心跳与状态 → 顺序调度 →
+会话关闭 → 收尾清理 → 释放锁，全部在此定义一次。调用方只用 ``strict``、
+``spec`` 与 ``status_owner`` 表达差异：
+
+* 常驻：``strict=False``（锁冲突跳过本次唤起）、``status_owner=resident``；
+* 补跑：``strict=True``（锁冲突拒绝执行）、``spec`` 可裁剪步骤、
+  ``status_owner=once``（独立状态分片，收尾时移除）。
+
+补跑因此同样拿到批次超时、取消事件与取数截止时间，不再出现「20 小时无
+截止轮询」「超时取消仍落正式远端名」「HEALTHCHECK/告警看不见补跑进展」。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+from datetime import datetime, timedelta
+
+from marketing_qa.clients.model_client import make_model_api
+from marketing_qa.pipeline.fetch import sftp_get
+from marketing_qa.pipeline.generate import generate_qa
+from marketing_qa.pipeline.retry import retry_on_error
+from marketing_qa.pipeline.upload import sftp_put
+
+from . import lock as file_lock
+from . import model_quota
+from . import status as batch_status
+from .budget import batch_budget, fetch_budget
+from .retention import TMP_MAX_AGE_SECONDS, cleanup
+from .scheduler import SequentialTaskScheduler
+
+logger = logging.getLogger(__name__)
+
+_SCHEDULE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def schedule_lock(profile: str) -> asyncio.Lock:
+    """进程内按业务线隔离的批次互斥锁。"""
+    return _SCHEDULE_LOCKS.setdefault(profile, asyncio.Lock())
+
+
+async def acquire_batch_lock(settings, *, strict: bool):
+    """批次锁唯一入口：补跑冲突时上抛，常驻调度冲突时跳过本次唤起。"""
+    fd = await asyncio.to_thread(file_lock.acquire, settings.lock_path())
+    if fd is None:
+        message = "另一实例持有批次锁，避免并发写同一份产物"
+        if strict:
+            raise file_lock.BatchLockError(f"{message}，补跑拒绝执行")
+        logger.error("[%s] %s，跳过本次调度", settings.profile, message)
+        batch_status.record_result(settings, "failure", f"{message}，跳过本次调度")
+        return None
+    if fd is file_lock.UNSUPPORTED:
+        logger.warning("[%s] 当前平台无跨进程锁，仅在进程内互斥", settings.profile)
+    return fd
+
+
+async def run_scheduler(scheduler: SequentialTaskScheduler, config: dict) -> None:
+    """统一批次级模型会话的生命周期：生成与重分析阶段复用同一连接池。
+
+    wait_for 超时会取消本协程，finally 里的 await 若被二次取消会留下未关闭的
+    aiohttp 会话；shield 让 aclose 在独立任务里跑完，常驻进程不再累积连接泄漏。
+    """
+    client = config.get("MODEL_CLIENT")
+    try:
+        await scheduler.run()
+    finally:
+        if client is not None:
+            try:
+                await asyncio.shield(client.aclose())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("批次级模型会话关闭失败（不影响批次结果）: %s", exc)
+
+
+def task_pipeline(settings, trigger_time: datetime,
+                  cancel_event: threading.Event | None = None,
+                  fetch_deadline: datetime | None = None):
+    """构造四步流水线；按业务线取请求级配额，注入取消事件与取数截止时间。"""
+    cfg = settings.transport_config(trigger_time)
+    cfg["MODEL_CLIENT"] = make_model_api(cfg, model_quota.quota_for(settings.profile))
+    if cancel_event is not None:
+        cfg["CANCEL_EVENT"] = cancel_event
+    if fetch_deadline is not None:
+        cfg["FETCH_DEADLINE"] = fetch_deadline
+    tasks = [
+        (sftp_get, (cfg,), {}),
+        (generate_qa, (cfg,), {}),
+        (retry_on_error, (cfg,), {}),
+        (sftp_put, (cfg,), {}),
+    ]
+    return tasks, cfg
+
+
+async def _heartbeat_loop(settings, cancel_event: threading.Event,
+                          interval_seconds: float, *,
+                          owner: str = batch_status.STATUS_OWNER_RESIDENT) -> None:
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            if cancel_event.is_set():
+                return
+            await asyncio.to_thread(batch_status.record_heartbeat, settings, owner)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[%s] 心跳刷新失败（不影响批次）: %s", settings.profile, exc)
+
+
+async def execute_batch(settings, trigger_time: datetime, *, spec: int = 0,
+                        strict: bool = True,
+                        status_owner: str = batch_status.STATUS_OWNER_RESIDENT,
+                        observe: bool = True,
+                        cleanup_after: bool = True) -> None:
+    """执行一次批次的唯一入口；异常上抛，状态与收尾在 finally 中保证。"""
+    lock = schedule_lock(settings.profile)
+    if not strict and lock.locked():
+        logger.error("[%s] 上一批次尚未结束，跳过本次调度（避免批次重叠与重复回传）",
+                     settings.profile)
+        batch_status.record_result(settings, "failure",
+                                   "上一批次尚未结束，跳过本次调度",
+                                   owner=status_owner)
+        return
+
+    async with lock:
+        fd = await acquire_batch_lock(settings, strict=strict)
+        if fd is None:
+            return
+        cancel_event = threading.Event()
+        heartbeat_task: asyncio.Task | None = None
+        timed_out = False
+        try:
+            if observe:
+                batch_status.record_start(settings, owner=status_owner)
+                heartbeat_task = asyncio.create_task(_heartbeat_loop(
+                    settings, cancel_event, settings.status_heartbeat_seconds,
+                    owner=status_owner))
+            max_seconds = batch_budget(settings)
+            fetch_deadline = datetime.now() + timedelta(
+                seconds=fetch_budget(settings, max_seconds))
+            scheduler = SequentialTaskScheduler()
+            tasks, cfg = task_pipeline(settings, trigger_time, cancel_event,
+                                       fetch_deadline)
+            if spec:
+                tasks = [tasks[spec - 1]]
+            scheduler.create_batch(tasks=tasks, trigger_time=trigger_time)
+            try:
+                await asyncio.wait_for(run_scheduler(scheduler, cfg),
+                                       timeout=max_seconds)
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                timed_out = True
+                if observe:
+                    batch_status.record_result(
+                        settings, "failure", f"批次超期: {exc}", owner=status_owner)
+                raise
+            except Exception as exc:
+                if observe:
+                    batch_status.record_result(settings, "failure", exc,
+                                               owner=status_owner)
+                raise
+            else:
+                if observe:
+                    batch_status.record_result(settings, "success",
+                                               owner=status_owner)
+        finally:
+            # 先置位取消：wait_for 超时后残留的同步 IO 与回传落正式名都据此中止
+            cancel_event.set()
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+            if cleanup_after:
+                try:
+                    await asyncio.to_thread(
+                        cleanup, settings,
+                        tmp_max_age_seconds=TMP_MAX_AGE_SECONDS,
+                        tmp_scope="profile",
+                    )
+                except Exception as exc:
+                    logger.warning("[%s] 批次收尾清理失败: %s", settings.profile, exc)
+            if timed_out and settings.cancel_grace_seconds:
+                try:
+                    await asyncio.sleep(settings.cancel_grace_seconds)
+                except asyncio.CancelledError:
+                    pass
+            if observe and status_owner != batch_status.STATUS_OWNER_RESIDENT:
+                batch_status.remove_status(settings, owner=status_owner)
+            await asyncio.to_thread(file_lock.release, fd)

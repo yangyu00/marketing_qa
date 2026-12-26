@@ -8,13 +8,18 @@
 * ``RemoteNotReadyError``（IOError 子类）：远端输入尚未就绪、连接暂时不可用
   或传输中断，由 ``pipeline/fetch.py`` / ``pipeline/upload.py`` 按各自预算重试。
 
-回传与本地原子写同口径：先 put 到带 PID 的 ``.part``，取消检查通过后才
-rename 成正式远端文件名，避免超时取消的残留线程留下半截文件被下游定长解析。
+回传与本地原子写同口径：先 put 到带 PID + 序号的 ``.part``，取消检查通过后才
+rename 成正式远端文件名；任何未完成 rename 的路径都在 finally 清理，
+避免超时取消的残留线程留下半截文件被下游定长解析。
 """
 
 from __future__ import annotations
 
+import itertools
 import os
+
+# 同进程多次重试不得复用同一个 .part 名（否则上次中断的残留会被误覆盖）
+_UPLOAD_ATTEMPTS = itertools.count()
 
 CONNECT_TIMEOUT = 30
 BANNER_TIMEOUT = 30
@@ -88,26 +93,31 @@ def fetch(ssh, remote_path: str, part_path: str) -> None:
         sftp.close()
 
 
-def upload(ssh, local_path: str, remote_path: str, cancel_check=None) -> bool:
-    """原子回传；返回是否真的落了正式文件名。"""
-    part = f"{remote_path}.{os.getpid()}.part"
-    sftp = _open_sftp(ssh)
+def _safe_remove(sftp, part: str) -> None:
+    """尽力清理远端半成品；连接已坏时不能掩盖原始异常。"""
     try:
-        try:
-            sftp.put(local_path, part)
-        except IOError:
-            try:
-                sftp.remove(part)
-            except IOError:
-                pass
-            raise
+        sftp.remove(part)
+    except (IOError, OSError):
+        pass
+
+
+def upload(ssh, local_path: str, remote_path: str, cancel_check=None) -> bool:
+    """原子回传；返回是否真的落了正式文件名。
+
+    任何未完成 rename 的路径（put 中断、取消、rename 失败）都在 finally 里
+    清理带 PID + 序号的 .part，避免远端残留被下游定长解析误读。
+    """
+    part = f"{remote_path}.{os.getpid()}.{next(_UPLOAD_ATTEMPTS)}.part"
+    sftp = _open_sftp(ssh)
+    renamed = False
+    try:
+        sftp.put(local_path, part)
         if cancel_check is not None and cancel_check():
-            try:
-                sftp.remove(part)
-            except IOError:
-                pass
             return False
         sftp.rename(part, remote_path)
+        renamed = True
+        return True
     finally:
+        if not renamed:
+            _safe_remove(sftp, part)
         sftp.close()
-    return True

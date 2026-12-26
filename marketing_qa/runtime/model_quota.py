@@ -1,8 +1,10 @@
-"""跨进程模型并发总闸：用 N 个 token 文件 + ``fcntl.flock`` 实现可跨容器共享的配额。
+"""按业务线的模型并发总闸：用 N 个 token 文件 + ``fcntl.flock`` 实现可跨容器共享的配额。
 
 一次模型请求必须先非阻塞拿到一个 token，拿不到就异步递增退避重试，释放时解锁。
 token 文件位于挂卷内的 ``output/``，常驻与补跑容器看到同一份目录。
-无 fcntl 的平台回落到 ``asyncio.Semaphore``（退化为进程内限流）。
+每条业务线持有独立的一组 token（文件名带业务线名），互不均占额度；同一业务线的
+常驻与补跑容器共享同一组 token。无 fcntl 的平台回落到 ``asyncio.Semaphore``
+（退化为进程内限流）。
 """
 
 from __future__ import annotations
@@ -25,6 +27,18 @@ TOKEN_PREFIX = ".model_quota."
 TOKEN_SUFFIX = ".token"
 POLL_INTERVAL_SECONDS = 0.05
 _LEASE: ContextVar = ContextVar("marketing_qa_model_quota_lease", default=None)
+# 批次入口按业务线构造一次，整条执行链路（常驻 / 补跑）共享这张表
+MODEL_QUOTAS: ContextVar = ContextVar("marketing_qa_model_quotas", default={})
+
+
+def set_quotas(quotas: dict) -> None:
+    """登记本进程各业务线的配额对象（按线独立，不取最大值合并）。"""
+    MODEL_QUOTAS.set(dict(quotas))
+
+
+def quota_for(profile: str):
+    """取某条业务线的请求级配额；未登记时回落客户端自带的进程内信号量。"""
+    return MODEL_QUOTAS.get().get(profile)
 
 
 @dataclass(frozen=True)
@@ -35,12 +49,17 @@ class _Lease:
 class CrossProcessQuota:
     """与 asyncio.Semaphore 同形状的 async context manager。"""
 
-    def __init__(self, directory: Path, limit: int,
+    def __init__(self, directory: Path, limit: int, name: str = "",
                  poll_interval: float = POLL_INTERVAL_SECONDS):
         self._directory = Path(directory)
         self._limit = max(1, int(limit))
         self._value = self._limit
+        self._name = (name or "").strip()
         self._poll_interval = poll_interval
+
+    def _token_path(self, index: int) -> Path:
+        stem = f"{self._name}." if self._name else ""
+        return self._directory / f"{TOKEN_PREFIX}{stem}{index}{TOKEN_SUFFIX}"
 
     def _try_acquire(self) -> _Lease | None:
         try:
@@ -49,7 +68,7 @@ class CrossProcessQuota:
             logger.warning("模型配额目录不可用，本次请求不限流: %s", exc)
             return _Lease(None)
         for index in range(self._limit):
-            path = self._directory / f"{TOKEN_PREFIX}{index}{TOKEN_SUFFIX}"
+            path = self._token_path(index)
             fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -88,9 +107,9 @@ class CrossProcessQuota:
         _LEASE.set(None)
 
 
-def build(directory: Path, limit: int):
-    """按平台能力构造配额；无 fcntl 时回落到进程内信号量。"""
+def build(directory: Path, limit: int, name: str = ""):
+    """按平台能力构造某条业务线的配额；无 fcntl 时回落到进程内信号量。"""
     if fcntl is None:
         logger.warning("当前平台不支持 fcntl，模型并发总闸退化为进程内信号量")
         return asyncio.Semaphore(max(1, int(limit)))
-    return CrossProcessQuota(directory, limit)
+    return CrossProcessQuota(directory, limit, name=name)

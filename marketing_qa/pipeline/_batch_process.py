@@ -96,9 +96,7 @@ async def iter_row_results(config, client, source_path, expected_columns, *, err
         for package, one_output, one_llm_result, raw in zip(
                 packages, outputs, llm_results, raw_rows):
             if one_llm_result:
-                try:
-                    package.parse(one_output, one_llm_result)
-                except Exception as exc:
-                    logger.warning("质检结果解析失败，转入 ERROR: %s", exc)
+                # 解析失败由 PromptPackage.parse 统一回滚，此处只按结果分派
+                package.parse(one_output, one_llm_result)
             yield RowResult(raw, one_output,
                             "empty" if one_output.is_empty() else "ok")

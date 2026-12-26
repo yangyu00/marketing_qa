@@ -16,7 +16,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     python3 scripts/alert_status.py / ./run.sh alert
     python3 -m unittest discover -s tests -v
     流水线 sftp_get → generate_qa → retry_on_error → sftp_put
-    （离线回归由假模型注入跑通，不连外部服务）
+    （常驻与 --once 共用 runtime/batch.py 的批次链路；离线回归由假模型
+     注入跑通，不连外部服务）
 
 
 1. 前置条件
@@ -71,7 +72,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
 -----------------
   ./run.sh [--seccomp unconfined|0|<profile.json>] [模式] [参数...]
 
-  模式（与 usage() 一一对应）：
+  模式（与 usage() 一一对应；清单唯一事实源为 run.sh 的 MODES 数组，
+  由 tests/test_doc_consistency.py 守卫 case 分支、usage() 与本文同步）：
     schedule/all    默认：后台启动常驻调度，同时运行全部启用业务线
     once YYYY-MM-DD 立即跑一次流水线，必带 --profile marketing，可加 --spec 1|2|3|4
     check           python3 -m marketing_qa --check 离线自检，可透传 --profile
@@ -141,6 +143,12 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     触发整容器重启）。
   * 状态文件 output/.batch.<线>.status 记录 phase / heartbeat_at / last_result /
     last_error / consecutive_failures；常驻批次失败不退出进程，编排层按此告警。
+  * --once 补跑不再走独立裸链路：与常驻共用 runtime/batch.py，同样有批次超时、
+    取消事件、取数截止时间、心跳、会话关闭与收尾清理；状态写独立分片
+    output/.batch.<线>.once.status（含 owner 字段），HEALTHCHECK 与 ./run.sh alert
+    在补跑期间可见进展与失败，补跑收尾删除该分片，不覆盖常驻状态、不留陈旧告警。
+  * HEALTHCHECK 默认不传 root，直接复用 runtime/status.py::configured_status_dirs()
+    的 Settings 口径与写入侧同源；显式 root 仅供自检 / 告警脚本指定临时目录。
   * 启动时启动补跑检测最近窗口产物缺失会按漏掉窗口的触发时刻自动补跑一次
     （日/月线通用，MQ_CATCH_UP_ON_START 可关，进程内每线最多一次）；监督重启后不重复补跑。
     回传阶段失败时主产物已落正式名，不重做生成，用 --once --spec 4 定点重传。
@@ -199,6 +207,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     按 MQ_UPLOAD_RETRY_TIMES 重试；put 失败会先清理远端 .part，清理失败时残留由远端侧保留策略处理。
   * 产物没落正式名：检查 output/ 下是否有 .part 残留（1 小时内受保护），
     以及 .batch.marketing.lock 是否被另一实例持有（补跑会拒绝执行）。
+  * 补跑期间看进展：output/.batch.marketing.once.status（补跑结束即移除）；
+    回传 .part 名带 PID + 序号，put 中断 / 取消 / rename 失败都会在 finally 清理。
   * 批次失败 / 疑似漏跑：`./run.sh alert` 会打印连续失败、心跳陈旧并建议补跑；
     确认窗口日期后用 ./run.sh once <日期> --profile marketing 补跑，
     仅回传失败时用 ./run.sh once <日期> --profile marketing --spec 4。

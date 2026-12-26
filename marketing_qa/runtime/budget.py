@@ -15,6 +15,9 @@ SFTP_ATTEMPT_IO_OVERHEAD = (CONNECT_TIMEOUT + BANNER_TIMEOUT
 
 # 取数窗口最多占「两次唤起间隔」的比例；剩余留给阶段 2~4 与收尾
 FETCH_WINDOW_RATIO = 1 / 3
+# 整批上限最多占调度周期的比例，给下一轮唤起留足确定的收尾空隙，
+# 避免上游晚到时批次几乎吃满整天
+MAX_CYCLE_RATIO = 2 / 3
 
 
 def compute_upload_reserve(settings) -> float:
@@ -23,17 +26,32 @@ def compute_upload_reserve(settings) -> float:
         settings.upload_interval_seconds + SFTP_ATTEMPT_IO_OVERHEAD)
 
 
+def compute_model_reserve(settings) -> float:
+    """生成 + 重分析阶段的保守时间预留。
+
+    配置里没有行数，这里按「每轮最坏串行调用」给上界：轮数含阶段 2，
+    每轮至多 model_max_retries 次、每次至多 model_timeout_seconds 秒。
+    仅用于容量对照，实际仍被 batch_budget 的周期比例截断。
+    """
+    rounds = settings.retry_rounds + 1
+    return (rounds * max(1, settings.model.max_retries)
+            * settings.model.timeout_seconds
+            + settings.retry_rounds * settings.retry_interval_seconds)
+
+
 def compute_batch_budget(settings) -> float:
     """未截断的理论预算（仅用于自检与容量对照，不直接作为超时上限）。"""
     fetch_budget = (settings.delay_second
                     + settings.retry_times * (settings.interval_seconds + SFTP_ATTEMPT_IO_OVERHEAD))
-    return fetch_budget + compute_upload_reserve(settings) + FINISH_MARGIN_SECONDS
+    return (fetch_budget + compute_model_reserve(settings)
+            + compute_upload_reserve(settings) + FINISH_MARGIN_SECONDS)
 
 
 def batch_budget(settings) -> float:
-    """实际批次上限：不超过两次唤起间隔，并为下一轮调度留出收尾余量。"""
-    return min(compute_batch_budget(settings),
-               settings.schedule_cycle_seconds() - FINISH_MARGIN_SECONDS)
+    """实际批次上限：压在调度周期的 MAX_CYCLE_RATIO 内并留收尾余量。"""
+    cycle = settings.schedule_cycle_seconds()
+    return min(compute_batch_budget(settings), cycle * MAX_CYCLE_RATIO,
+               cycle - FINISH_MARGIN_SECONDS)
 
 
 def fetch_budget(settings, max_seconds: float | None = None) -> float:

@@ -17,23 +17,21 @@ import asyncio
 import calendar
 import logging
 import sys
-import threading
 import time
-from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from .clients.sftp_client import SftpConnectionError
 from .config.env import apply_env_file
 from .config.settings import ConfigurationError, Settings, resolve_profiles
-from .runtime import lock as file_lock
+from .runtime import batch
 from .runtime import model_quota
 from .runtime import status as batch_status
 from .runtime.budget import (batch_budget, compute_batch_budget,
                              compute_upload_reserve, fetch_budget)
 from .runtime.logging_conf import configure_logging
 from .runtime.retention import TMP_MAX_AGE_SECONDS, cleanup, cleanup_many
-from .runtime.scheduler import SequentialTaskScheduler, schedule_at
+from .runtime.scheduler import schedule_at
 
 logger = logging.getLogger(__name__)
 
@@ -43,50 +41,17 @@ SUPERVISOR_RESET_SECONDS = 3600
 CATCH_UP_MAX_LATE_SECONDS = 3 * 24 * 3600
 
 _CATCH_UP_ATTEMPTED: set[str] = set()
-_SCHEDULE_LOCKS: dict[str, asyncio.Lock] = {}
-_MODEL_SEMAPHORE: ContextVar = ContextVar("marketing_qa_global_model_semaphore", default=None)
+
+# 兼容入口：批次链路实现已下沉到 runtime/batch.py，常驻与补跑共用
+_lock_for = batch.schedule_lock
+_acquire_batch_lock = batch.acquire_batch_lock
+_run_scheduler = batch.run_scheduler
+_task_pipeline = batch.task_pipeline
 
 
 def global_model_concurrency(settings_map: dict[str, Settings]) -> int:
-    return max((s.model_concurrency for s in settings_map.values()), default=1)
-
-
-def _lock_for(profile: str) -> asyncio.Lock:
-    return _SCHEDULE_LOCKS.setdefault(profile, asyncio.Lock())
-
-
-async def _acquire_batch_lock(settings: Settings, *, strict: bool):
-    """批次锁唯一入口：补跑冲突时上抛，常驻调度冲突时跳过本次唤起。"""
-    fd = await asyncio.to_thread(file_lock.acquire, settings.lock_path())
-    if fd is None:
-        message = "另一实例持有批次锁，避免并发写同一份产物"
-        if strict:
-            raise file_lock.BatchLockError(f"{message}，补跑拒绝执行")
-        logger.error("[%s] %s，跳过本次调度", settings.profile, message)
-        batch_status.record_result(settings, "failure", f"{message}，跳过本次调度")
-        return None
-    if fd is file_lock.UNSUPPORTED:
-        logger.warning("[%s] 当前平台无跨进程锁，仅在进程内互斥", settings.profile)
-    return fd
-
-
-async def _run_scheduler(scheduler: SequentialTaskScheduler, config: dict) -> None:
-    """统一批次级模型会话的生命周期：生成与重分析阶段复用同一连接池。
-
-    wait_for 超时会取消本协程，finally 里的 await 若被二次取消会留下未关闭的
-    aiohttp 会话；shield 让 aclose 在独立任务里跑完，常驻进程不再累积连接泄漏。
-    """
-    client = config.get("MODEL_CLIENT")
-    try:
-        await scheduler.run()
-    finally:
-        if client is not None:
-            try:
-                await asyncio.shield(client.aclose())
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("批次级模型会话关闭失败（不影响批次结果）: %s", exc)
+    """各业务线配额之和；配额按线独立，不再取最大值合并成单一总闸。"""
+    return sum(s.model_concurrency for s in settings_map.values())
 
 
 def parse_args(argv: list | None = None) -> argparse.Namespace:
@@ -132,123 +97,19 @@ def parse_trigger_date(raw: str) -> datetime:
     raise ConfigurationError(f"非法日期 {raw!r}，应为 YYYY-MM-DD / YYYYMMDD / YYYYMMDD000000")
 
 
-def _task_pipeline(settings: Settings, trigger_time: datetime,
-                   cancel_event: threading.Event | None = None,
-                   fetch_deadline: datetime | None = None):
-    from marketing_qa.clients.model_client import make_model_api
-    from marketing_qa.pipeline.fetch import sftp_get
-    from marketing_qa.pipeline.generate import generate_qa
-    from marketing_qa.pipeline.retry import retry_on_error
-    from marketing_qa.pipeline.upload import sftp_put
-
-    cfg = settings.transport_config(trigger_time)
-    # 整批次一个 ClientSession：阶段 2 与阶段 3 复用，由 _run_scheduler 收尾关闭；
-    # 跨进程配额直接注入客户端，按单次请求取用
-    cfg["MODEL_CLIENT"] = make_model_api(cfg, _MODEL_SEMAPHORE.get())
-    if cancel_event is not None:
-        cfg["CANCEL_EVENT"] = cancel_event
-    if fetch_deadline is not None:
-        cfg["FETCH_DEADLINE"] = fetch_deadline
-    tasks = [
-        (sftp_get, (cfg,), {}),
-        (generate_qa, (cfg,), {}),
-        (retry_on_error, (cfg,), {}),
-        (sftp_put, (cfg,), {}),
-    ]
-    return tasks, cfg
-
-
 async def run_pipeline(settings: Settings, trigger_time: datetime, spec: int = 0) -> None:
-    """单次执行：与常驻同业务线共用互斥，按 spec 裁剪流水线，失败上抛。"""
-    async with _lock_for(settings.profile):
-        fd = await _acquire_batch_lock(settings, strict=True)
-        try:
-            scheduler = SequentialTaskScheduler()
-            tasks, cfg = _task_pipeline(settings, trigger_time)
-            if spec:
-                tasks = [tasks[spec - 1]]
-            scheduler.create_batch(tasks=tasks, trigger_time=trigger_time)
-            await _run_scheduler(scheduler, cfg)
-        finally:
-            await asyncio.to_thread(file_lock.release, fd)
-
-
-async def _heartbeat_loop(settings: Settings, cancel_event: threading.Event,
-                          interval_seconds: float) -> None:
-    while True:
-        try:
-            await asyncio.sleep(interval_seconds)
-            if cancel_event.is_set():
-                return
-            await asyncio.to_thread(batch_status.record_heartbeat, settings)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("[%s] 心跳刷新失败（不影响批次）: %s", settings.profile, exc)
+    """单次执行：与常驻共用同一条批次链路，只裁剪 spec 与状态分片。"""
+    await batch.execute_batch(
+        settings, trigger_time, spec=spec, strict=True,
+        status_owner=batch_status.STATUS_OWNER_ONCE)
 
 
 async def _run_batch_cycle(settings: Settings,
                            trigger_time: datetime | None = None) -> None:
-    """一次常驻/补跑批次：互斥、心跳与结果状态、每批次清理、超期兜底。
-
-    trigger_time 由启动补跑显式传入漏掉的那个窗口；常规调度则按当天唤起时刻推导。
-    """
-    lock = _lock_for(settings.profile)
-    if lock.locked():
-        logger.error("[%s] 上一批次尚未结束，跳过本次调度（避免批次重叠与重复回传）",
-                     settings.profile)
-        batch_status.record_result(settings, "failure", "上一批次尚未结束，跳过本次调度")
-        return
-    async with lock:
-        fd = await _acquire_batch_lock(settings, strict=False)
-        if fd is None:
-            return
-        cancel_event = threading.Event()
-        heartbeat_task: asyncio.Task | None = None
-        timed_out = False
-        try:
-            batch_status.record_start(settings)
-            heartbeat_task = asyncio.create_task(
-                _heartbeat_loop(settings, cancel_event, settings.status_heartbeat_seconds))
-            trigger_time = trigger_time or settings.trigger_time(datetime.now())
-            max_seconds = batch_budget(settings)
-            fetch_deadline = datetime.now() + timedelta(seconds=fetch_budget(settings, max_seconds))
-            scheduler = SequentialTaskScheduler()
-            tasks, cfg = _task_pipeline(settings, trigger_time, cancel_event, fetch_deadline)
-            scheduler.create_batch(tasks=tasks, trigger_time=trigger_time)
-            try:
-                await asyncio.wait_for(_run_scheduler(scheduler, cfg), timeout=max_seconds)
-            except (asyncio.TimeoutError, TimeoutError) as exc:
-                timed_out = True
-                batch_status.record_result(settings, "failure", f"批次超期: {exc}")
-                raise
-            except Exception as exc:
-                batch_status.record_result(settings, "failure", exc)
-                raise
-            else:
-                batch_status.record_result(settings, "success")
-        finally:
-            cancel_event.set()
-            if heartbeat_task is not None:
-                heartbeat_task.cancel()
-                try:
-                    await heartbeat_task
-                except asyncio.CancelledError:
-                    pass
-            try:
-                await asyncio.to_thread(
-                    cleanup, settings,
-                    tmp_max_age_seconds=TMP_MAX_AGE_SECONDS,
-                    tmp_scope="profile",
-                )
-            except Exception as exc:
-                logger.warning("[%s] 常驻清理失败: %s", settings.profile, exc)
-            if timed_out and settings.cancel_grace_seconds:
-                try:
-                    await asyncio.sleep(settings.cancel_grace_seconds)
-                except asyncio.CancelledError:
-                    pass
-            await asyncio.to_thread(file_lock.release, fd)
+    """一次常驻批次；trigger_time 由启动补跑显式传入漏掉的那个窗口。"""
+    await batch.execute_batch(
+        settings, trigger_time or settings.trigger_time(datetime.now()),
+        strict=False, status_owner=batch_status.STATUS_OWNER_RESIDENT)
 
 
 def _recent_due(settings: Settings, now: datetime) -> datetime:
@@ -356,9 +217,11 @@ async def run_all_scheduled(settings_map: dict[str, Settings]) -> None:
 
 
 async def run(settings_map: dict[str, Settings], args: argparse.Namespace) -> None:
-    first = next(iter(settings_map.values()))
-    _MODEL_SEMAPHORE.set(
-        model_quota.build(first.local_output_dir, global_model_concurrency(settings_map)))
+    model_quota.set_quotas({
+        name: model_quota.build(settings.local_output_dir,
+                                settings.model_concurrency, name=name)
+        for name, settings in settings_map.items()
+    })
     if args.check:
         targets = [settings_map[args.profile]] if args.profile else list(settings_map.values())
         now = datetime.now()

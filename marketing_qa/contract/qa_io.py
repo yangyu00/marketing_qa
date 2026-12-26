@@ -13,6 +13,19 @@ from datetime import datetime
 
 from .json_payload import extract_qa_payload
 
+# 下游按「38 列定长 TSV」解析，模型返回的判定说明里若带 Tab / 换行会直接
+# 撕裂列边界与逻辑记录数；写出前统一转义为可见字面量，保证列数恒定。
+_OUTPUT_ESCAPES = (("\\", "\\\\"), ("\t", "\\t"), ("\r", "\\r"), ("\n", "\\n"))
+
+
+def escape_output_value(value) -> str:
+    """把任意结果值转成不破坏 TSV 定长契约的单行文本。"""
+    text = "" if value is None else str(value)
+    for raw, escaped in _OUTPUT_ESCAPES:
+        text = text.replace(raw, escaped)
+    return text
+
+
 MAX_RES_FIELDS = 30
 BASE_OUTPUT_FIELDS = ("type_", "time", "product_no", "city_name", "flow_num",
                       "seat_text", "user_text", "result_time")
@@ -81,9 +94,15 @@ class QaOutput:
                 value = payload[key]
                 setattr(self, field_name, "" if value is None else str(value))
 
+    def reset_results(self) -> None:
+        """回滚已写入的部分结果，避免「半截成功行」混入主产物。"""
+        for name in RES_FIELDS:
+            setattr(self, name, "")
+
     def is_empty(self) -> bool:
         """所有结果列都为空，说明模型降级或解析失败。"""
         return not any(str(getattr(self, name, "")).strip() for name in RES_FIELDS)
 
     def __str__(self):
-        return "\t".join(str(getattr(self, name, "")) for name in OUTPUT_FIELDS)
+        return "\t".join(escape_output_value(getattr(self, name, ""))
+                         for name in OUTPUT_FIELDS)

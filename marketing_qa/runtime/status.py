@@ -22,11 +22,20 @@ logger = logging.getLogger(__name__)
 STATUS_PREFIX = ".batch."
 STATUS_SUFFIX = ".status"
 DEFAULT_STALE_SECONDS = 300
+# 常驻写入侧使用无后缀分片；一次性补跑用独立分片，结束后移除，避免
+# 与常驻心跳互相覆盖，也不给 status_alerts 留下陈旧噪声
+STATUS_OWNER_RESIDENT = "resident"
+STATUS_OWNER_ONCE = "once"
 
 
-def status_path(settings) -> Path:
-    """本业务线状态文件（与锁文件同目录、不同后缀，互不干扰）。"""
-    return settings.local_output_dir / f"{STATUS_PREFIX}{settings.profile}{STATUS_SUFFIX}"
+def status_path(settings, owner: str = STATUS_OWNER_RESIDENT) -> Path:
+    """本业务线状态文件（与锁文件同目录、不同后缀，互不干扰）。
+
+    ``owner`` 区分执行者：常驻为 ``.batch.<线>.status``，补跑为
+    ``.batch.<线>.once.status``，两者都命中 status_glob()。
+    """
+    suffix = "" if owner == STATUS_OWNER_RESIDENT else f".{owner}"
+    return settings.local_output_dir / f"{STATUS_PREFIX}{settings.profile}{suffix}{STATUS_SUFFIX}"
 
 
 def status_glob() -> str:
@@ -37,25 +46,26 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def read_status(settings) -> dict:
+def read_status(settings, owner: str = STATUS_OWNER_RESIDENT) -> dict:
     """读取状态；缺失或损坏一律返回空 dict。"""
     try:
-        data = json.loads(status_path(settings).read_text(encoding="utf-8"))
+        data = json.loads(status_path(settings, owner).read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError, TypeError):
         return {}
 
 
-def write_status(settings, **fields) -> None:
+def write_status(settings, owner: str = STATUS_OWNER_RESIDENT, **fields) -> None:
     """合并字段后原子写回，自动刷新心跳、pid 与 stale 口径。"""
-    path = status_path(settings)
+    path = status_path(settings, owner)
     try:
         if not path.parent.is_dir():
             return
-        data = read_status(settings)
+        data = read_status(settings, owner)
         data.update(fields)
         data.update({
             "profile": settings.profile,
+            "owner": owner,
             "pid": os.getpid(),
             "heartbeat_at": _now(),
             "stale_seconds": float(getattr(settings, "status_stale_seconds",
@@ -67,17 +77,18 @@ def write_status(settings, **fields) -> None:
         logger.warning("[%s] 批次状态写入失败（不影响批次）: %s", settings.profile, exc)
 
 
-def record_start(settings, phase: str = "running") -> None:
-    write_status(settings, phase=phase, batch_started_at=_now())
+def record_start(settings, phase: str = "running",
+                owner: str = STATUS_OWNER_RESIDENT) -> None:
+    write_status(settings, owner, phase=phase, batch_started_at=_now())
 
 
-def record_heartbeat(settings) -> None:
+def record_heartbeat(settings, owner: str = STATUS_OWNER_RESIDENT) -> None:
     """刷新心跳，落盘按 ``stale_seconds / 3`` 降频，避免频繁 os.replace。"""
-    path = status_path(settings)
+    path = status_path(settings, owner)
     if not path.is_file():
-        write_status(settings)
+        write_status(settings, owner)
         return
-    data = read_status(settings)
+    data = read_status(settings, owner)
     min_interval = float(getattr(settings, "status_stale_seconds",
                                  DEFAULT_STALE_SECONDS)) / 3
     raw = data.get("heartbeat_at")
@@ -88,17 +99,26 @@ def record_heartbeat(settings) -> None:
                 return
         except (TypeError, ValueError):
             pass
-    write_status(settings)
+    write_status(settings, owner)
 
 
-def record_idle(settings) -> None:
+def record_idle(settings, owner: str = STATUS_OWNER_RESIDENT) -> None:
     """常驻启动后、尚未进入批次时的基线状态。"""
-    write_status(settings, phase="idle", batch_started_at=None)
+    write_status(settings, owner, phase="idle", batch_started_at=None)
 
 
-def record_result(settings, result: str, error: BaseException | str | None = None) -> None:
+def remove_status(settings, owner: str) -> None:
+    """移除一次性执行者的状态分片（补跑收尾用），避免留下陈旧心跳。"""
+    try:
+        status_path(settings, owner).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("[%s] 状态分片清理失败（不影响批次）: %s", settings.profile, exc)
+
+
+def record_result(settings, result: str, error: BaseException | str | None = None,
+                  owner: str = STATUS_OWNER_RESIDENT) -> None:
     """收尾：success 清零连续失败，failure 累加并留下错误摘要。"""
-    previous = read_status(settings)
+    previous = read_status(settings, owner)
     consecutive = int(previous.get("consecutive_failures", 0) or 0)
     fields = {
         "phase": "idle",
@@ -115,7 +135,7 @@ def record_result(settings, result: str, error: BaseException | str | None = Non
         fields["last_failure_at"] = now
         fields["last_error"] = str(error)[:500] if error else None
     fields["consecutive_failures"] = consecutive
-    write_status(settings, **fields)
+    write_status(settings, owner, **fields)
 
 
 # ---- 编排侧共用口径：目录解析与告警判定只在此定义一次 ----

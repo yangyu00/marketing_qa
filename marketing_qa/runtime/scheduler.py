@@ -9,10 +9,10 @@ from __future__ import annotations
 import asyncio
 import calendar
 import functools
-import heapq
 import inspect
 import logging
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable, Optional
 
@@ -28,26 +28,30 @@ class BatchFailedError(RuntimeError):
         self.cause = cause
 
 
-@dataclass(order=True)
+@dataclass(frozen=True)
 class ScheduledBatch:
     trigger_time: datetime
-    tasks: tuple = field(compare=False)
+    tasks: tuple
 
 
 class SequentialTaskScheduler:
-    """顺序执行的任务调度器（最小堆按触发时间排序）。"""
+    """顺序执行的任务调度器（先创建先执行，无排序/状态机）。
+
+    实际调用方每批次只创建一批，按触发时间排序从未生效；保留批次对象仅为
+    携带 trigger_date 与任务元组。
+    """
 
     def __init__(self):
-        self._batches: list[ScheduledBatch] = []
+        self._batches: deque[ScheduledBatch] = deque()
 
     def create_batch(self, tasks, trigger_time: datetime) -> None:
-        heapq.heappush(self._batches, ScheduledBatch(trigger_time, tuple(tasks)))
+        self._batches.append(ScheduledBatch(trigger_time, tuple(tasks)))
         logger.info("新的批任务已于 %s 创建", trigger_time.strftime("%Y-%m-%d %H:%M:%S"))
 
     async def run(self) -> None:
         """逐个批次顺序执行，失败即上抛。"""
         while self._batches:
-            await self._execute_batch(heapq.heappop(self._batches))
+            await self._execute_batch(self._batches.popleft())
 
     async def _execute_batch(self, batch: ScheduledBatch) -> None:
         trigger_date = batch.trigger_time.strftime("%Y-%m-%d")

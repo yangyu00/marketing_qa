@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from string import Template
 from typing import Mapping
 
 from marketing_qa.contract.qa_io import QaOutput
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -43,4 +46,9 @@ class PromptPackage:
         return QaOutput(qa_input)
 
     def parse(self, output: QaOutput, llm_result: str) -> None:
-        output.parse(llm_result, self.mirror_dict)
+        """解析协议唯一入口：异常必须回滚已写入的 res_N，整行转 ERROR。"""
+        try:
+            output.parse(llm_result, self.mirror_dict)
+        except Exception as exc:
+            output.reset_results()
+            logger.warning("质检结果解析失败，已回滚部分结果并转入 ERROR: %s", exc)

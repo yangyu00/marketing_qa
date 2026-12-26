@@ -71,6 +71,22 @@ class DocConsistencyTest(unittest.TestCase):
             if line.strip() and not line.strip().startswith("#"):
                 self.assertNotIn("EXPOSE", line)
 
+    def test_run_sh_modes_are_in_sync(self):
+        """MODES 数组、case 分支与运行手册的模式集合必须一致。"""
+        text = (ROOT / "run.sh").read_text(encoding="utf-8")
+        declared = set(re.search(r"MODES=\(([^)]*)\)", text).group(1).split())
+        case_block = text.split('case "$MODE" in', 1)[1].split("esac", 1)[0]
+        branches = set()
+        for line in case_block.splitlines():
+            matched = re.match(r"\s*([A-Za-z0-9_|\-*]+)\)", line)
+            if matched:
+                branches.update(p for p in matched.group(1).split("|") if p)
+        branches = {p for p in branches if not p.startswith("-") and p != "*"}
+        self.assertEqual(declared, branches)
+        how = (ROOT / "how_to_run.txt").read_text(encoding="utf-8")
+        for mode in declared:
+            self.assertIn(mode, how, f"how_to_run.txt 缺少模式 {mode}")
+
     def test_version_is_semver_like(self):
         self.assertRegex(__version__, r"^\d+\.\d+\.\d+$")
 

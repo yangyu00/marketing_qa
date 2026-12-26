@@ -85,6 +85,10 @@ prepare_name() {
     docker rm -f "$ACTIVE_CONTAINER_NAME" >/dev/null || true
 }
 
+# 模式唯一清单：case 分支、usage() 与 how_to_run.txt 由
+# tests/test_doc_consistency.py::test_run_sh_modes_are_in_sync 守卫一致性
+MODES=(schedule all once check cli exec cleanup alert test shell logs stop rm help)
+
 usage() {
     cat <<'EOF'
 用法: ./run.sh [--seccomp unconfined|0|<profile.json>] [模式] [参数...]
@@ -150,6 +154,7 @@ less output/run.log；排查完 ./run.sh stop，下次 ./run.sh 会归档旧日�
   ./run.sh logs
   ./run.sh stop
 EOF
+    printf '  全部模式: %s\n' "${MODES[*]}"
 }
 
 MODE="${1:-schedule}"
