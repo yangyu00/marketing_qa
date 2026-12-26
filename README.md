@@ -304,3 +304,32 @@ python3 scripts/alert_status.py               # 按状态文件告警
 ./run.sh                                     # 后台常驻（详见 how_to_run.txt）
 ./run.sh alert                                # 容器内等价的告警入口
 ```
+
+---
+
+## 7. 整改记录与验证
+
+本次整改按「验收链 → 单线收敛 → 双口径收敛 → 健壮性 → 可观测与守卫」五步顺序执行，
+基线为 `codeload` 取回的 `master` 归档包，不涉及凭据内容调整。各步口径已分别写入
+第 1~6 章，这里只留对照清单与验证结果。
+
+| 顺序 | 落点 | 关键改动 |
+|---|---|---|
+| 1 | 验收链 | 新增 `.github/workflows/ci.yml`（离线回归 + `pip install -e '.[dev]'` + ruff + `--check`），删除误提交的 `.idea/`；原包 2 failures + 1 error 消除 |
+| 2 | 单线收敛 | 删 `PROFILE_NAMES` / `_PROFILE_BUILDERS` / `get_profile()` / `settings_map` / `run_all_scheduled` / `asyncio.gather` / `--profile`，改为唯一 `MARKETING_PROFILE` 与单个 `Settings` 显式下传；锁、配额、状态、清理均改固定名，`cleanup_many()` 删除；`.env` 生效键 8 → 7 |
+| 3 | 双口径收敛 | `RETRY_TIMES` 只保留生效值（`task_pipeline` 唯一注入），名义值另命名；生效轮询按「间隔 + 150s 固定超时」截断为 25 次；38 列由 `contract/qa_io.py` 派生；`SFTP_TIMEOUT_TOTAL=150` 派生出 `MIN_STOP_TIMEOUT=155` |
+| 4 | 健壮性 | `atomic_write_pair` 让主产物与 ERROR 两份 `.part` 同批提交、失败时 ERROR 复原；`--check` 升级为项目布局强校验 |
+| 5 | 可观测与守卫 | 状态目录缺失直接判 unhealthy；锁冲突写 once 分片供 `./run.sh alert` 读取；文档守卫改为结构化断言（章节 / 表格列头 / 配置键声明表覆盖、逐行解析注释键） |
+
+验证结果（全离线，不连外部服务）：
+
+```
+python3 -m unittest discover -s tests -v   # Ran 136 tests, OK
+python3 -m ruff check .                    # All checks passed!
+python3 -m marketing_qa --check            # 退出码 0
+python3 -m marketing_qa --cleanup-only     # 退出码 0
+bash -n run.sh                             # OK
+```
+
+`--check` 摘要：批次上限 16.00h、取数窗口 5.33h、生效轮询 25 次（名义 120 次）、
+回传预留 630s、`.part` 活跃保护 3600s。
