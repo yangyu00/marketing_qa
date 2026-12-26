@@ -1,0 +1,61 @@
+"""原子写、原子下载与批次取消判定：输入输出两侧对称，避免留下能被误判为完整的残缺文件。
+
+临时文件名带 PID，文件名以 ``.part`` 结尾，保留期清理的活跃残留保护规则生效。
+远端回传同样使用带 PID 的 ``.part`` + rename（见 clients/sftp_client.py::upload）。
+本模块位于 ``common`` 层，供 ``pipeline`` 与 ``runtime`` 共同向下依赖。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+
+
+def part_path(path) -> str:
+    """当前进程专属的半成品路径。"""
+    return f"{path}.{os.getpid()}.part"
+
+
+def is_cancelled(config) -> bool:
+    """批次已被 wait_for 超时/取消。
+
+    唯一的取消判定口径，供同步 IO 开工前与远端回传落正式名前共用；
+    ``CANCEL_EVENT`` 由 cli._task_pipeline 注入 transport_config。
+    """
+    event = config.get("CANCEL_EVENT")
+    return event is not None and event.is_set()
+
+
+@contextlib.contextmanager
+def atomic_text_write(path):
+    """产出 .part 文件句柄，正常退出后 os.replace；异常时清理半成品。"""
+    tmp = part_path(path)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as file:
+            yield file
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def atomic_download(fetch_to_part, target, cancel_check=None) -> bool:
+    """fetch_to_part(part_path) 写临时文件，成功后原子替换到 target。
+
+    已启动的同步 IO 无法中断，但下载完成、``os.replace`` 之前会再查一次取消：
+    批次超期取消时只删除 .part，绝不把半成品落为正式输入。
+    """
+    tmp = part_path(target)
+    try:
+        fetch_to_part(tmp)
+        if cancel_check is not None and cancel_check():
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            return False
+        os.replace(tmp, target)
+        return True
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise

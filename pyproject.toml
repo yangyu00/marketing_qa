@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "marketing-qa"
+description = "营销策略质检批处理服务（单业务线常驻，工程化版本）"
+requires-python = ">=3.11"
+# 版本唯一事实源为 marketing_qa/__init__.py 的 __version__；依赖唯一事实源为 requirements.txt
+dynamic = ["version", "dependencies"]
+
+[tool.setuptools.dynamic]
+version = {attr = "marketing_qa.__version__"}
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.packages.find]
+include = ["marketing_qa*"]

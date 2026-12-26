@@ -1,0 +1,31 @@
+# 运行期仍以 -v <项目根>:/app 挂卷覆盖，容器内以宿主机源码为准。
+# .env 实配与 .env.* 参考清单不进镜像；唯一部署模板 .env.example 为占位值。
+.env
+.env.*
+!.env.example
+
+.git
+.github/
+.idea/
+.vscode/
+*.iml
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+docker_image/
+*.log
+*.part
+*.tmp
+*.tar
+*.tar.gz
+*.zip
+.DS_Store
+
+inbox/
+output/

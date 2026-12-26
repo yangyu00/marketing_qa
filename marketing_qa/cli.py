@@ -1,0 +1,426 @@
+"""统一 CLI：配置加载 → 校验 → 调度 / 单次执行 / 清理 / 自检。
+
+启动顺序固定为 configure_logging → apply_env_file → resolve_profiles →
+逐业务线 Settings.from_env(profile=...) → validate；配置实例由 run() 显式下传，
+无进程内全局单例。常驻启动同时调度全部启用业务线（当前只有 marketing 一条，
+注册表机制保持可扩展），每条线由 ``_supervise_profile`` 单独监督。
+
+退出码：0 成功；2 配置/连接错误（沿 BatchFailedError.cause / __cause__ 链识别
+被包装的根因）；3 运行/启动失败（带完整异常日志）。常驻模式的批次异常被监督
+循环捕获后不退出进程，结果由 runtime/status.py 写入 .batch.<线>.status。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import calendar
+import logging
+import sys
+import threading
+import time
+from contextvars import ContextVar
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from .clients.sftp_client import (AUTH_TIMEOUT, BANNER_TIMEOUT, CHANNEL_TIMEOUT,
+                                  CONNECT_TIMEOUT, SftpConnectionError)
+from .config.env import apply_env_file
+from .config.settings import ConfigurationError, Settings, resolve_profiles
+from .runtime import lock as file_lock
+from .runtime import model_quota
+from .runtime import status as batch_status
+from .runtime.logging_conf import configure_logging
+from .runtime.retention import TMP_MAX_AGE_SECONDS, cleanup, cleanup_many
+from .runtime.scheduler import SequentialTaskScheduler, schedule_at
+
+logger = logging.getLogger(__name__)
+
+FINISH_MARGIN_SECONDS = 300
+SFTP_ATTEMPT_IO_OVERHEAD = (CONNECT_TIMEOUT + BANNER_TIMEOUT
+                            + AUTH_TIMEOUT + CHANNEL_TIMEOUT)
+
+SUPERVISOR_BACKOFF_SECONDS = 1
+SUPERVISOR_MAX_BACKOFF_SECONDS = 60
+SUPERVISOR_RESET_SECONDS = 3600
+CATCH_UP_MAX_LATE_SECONDS = 3 * 24 * 3600
+
+_CATCH_UP_ATTEMPTED: set[str] = set()
+_SCHEDULE_LOCKS: dict[str, asyncio.Lock] = {}
+_MODEL_SEMAPHORE: ContextVar = ContextVar("marketing_qa_global_model_semaphore", default=None)
+
+
+def compute_upload_reserve(settings: Settings) -> float:
+    return settings.upload_retry_times * (
+        settings.upload_interval_seconds + SFTP_ATTEMPT_IO_OVERHEAD)
+
+
+def compute_batch_budget(settings: Settings) -> float:
+    fetch_budget = (settings.delay_second
+                    + settings.retry_times * (settings.interval_seconds + SFTP_ATTEMPT_IO_OVERHEAD))
+    return fetch_budget + compute_upload_reserve(settings) + FINISH_MARGIN_SECONDS
+
+
+def global_model_concurrency(settings_map: dict[str, Settings]) -> int:
+    return max((s.model_concurrency for s in settings_map.values()), default=1)
+
+
+def _lock_for(profile: str) -> asyncio.Lock:
+    return _SCHEDULE_LOCKS.setdefault(profile, asyncio.Lock())
+
+
+def parse_args(argv: list | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="营销策略质检批处理服务")
+    parser.add_argument(
+        "--once", metavar="DATE",
+        help="立即跑一次；DATE 支持 YYYY-MM-DD / YYYYMMDD / YYYYMMDD000000",
+    )
+    parser.add_argument(
+        "--spec", type=int, default=0,
+        help="只执行流水线某一步：1=sftp_get, 2=generate_qa, 3=retry_on_error, "
+             "4=sftp_put，从 1 开始",
+    )
+    parser.add_argument("--cleanup-only", action="store_true", help="只做一次保留期清理")
+    parser.add_argument("--check", action="store_true", help="只校验配置与路径，不连任何外部服务")
+    parser.add_argument("--profile", default=None,
+                        help="仅用于 --check / --once 定位单条业务线；常驻模式同时启动全部业务线")
+    parser.add_argument("--log-level", default="INFO", help="日志级别，默认 INFO")
+    parser.add_argument("--env-file", default=None, metavar="PATH", help="指定 .env 路径")
+    parser.add_argument("--no-env-file", action="store_true", help="完全忽略 .env，只使用进程环境变量")
+    args = parser.parse_args(argv)
+    if args.once and args.cleanup_only:
+        parser.error("--once 不能与 --cleanup-only 同时使用")
+    if args.check and (args.once or args.cleanup_only):
+        parser.error("--check 不能与 --once / --cleanup-only 同时使用")
+    if not 0 <= args.spec <= 4:
+        parser.error("--spec 只能是 0（全部）或 1~4")
+    if args.spec and not args.once:
+        parser.error("--spec 仅在 --once 下有效")
+    if args.once and not args.profile:
+        parser.error("--once 必须用 --profile 指定要补跑的业务线")
+    if args.profile and not (args.once or args.check):
+        parser.error("--profile 仅用于 --check / --once 定位单条业务线；常驻模式同时启动全部业务线")
+    return args
+
+
+def parse_trigger_date(raw: str) -> datetime:
+    for fmt in ("%Y-%m-%d", "%Y%m%d", "%Y%m%d000000"):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    raise ConfigurationError(f"非法日期 {raw!r}，应为 YYYY-MM-DD / YYYYMMDD / YYYYMMDD000000")
+
+
+def _task_pipeline(settings: Settings, trigger_time: datetime,
+                   cancel_event: threading.Event | None = None,
+                   fetch_deadline: datetime | None = None):
+    from marketing_qa.pipeline.fetch import sftp_get
+    from marketing_qa.pipeline.generate import generate_qa
+    from marketing_qa.pipeline.retry import retry_on_error
+    from marketing_qa.pipeline.upload import sftp_put
+
+    cfg = settings.transport_config(trigger_time)
+    if cancel_event is not None:
+        cfg["CANCEL_EVENT"] = cancel_event
+    if fetch_deadline is not None:
+        cfg["FETCH_DEADLINE"] = fetch_deadline
+    quota = _MODEL_SEMAPHORE.get()
+    if quota is not None:
+        cfg["BATCH_QUOTA"] = quota
+    return [
+        (sftp_get, (cfg,), {}),
+        (generate_qa, (cfg,), {}),
+        (retry_on_error, (cfg,), {}),
+        (sftp_put, (cfg,), {}),
+    ]
+
+
+async def run_pipeline(settings: Settings, trigger_time: datetime, spec: int = 0) -> None:
+    """单次执行：与常驻同业务线共用互斥，按 spec 裁剪流水线，失败上抛。"""
+    async with _lock_for(settings.profile):
+        fd = await asyncio.to_thread(file_lock.acquire, settings.lock_path())
+        if fd is None:
+            raise file_lock.BatchLockError(
+                "另一实例持有批次锁，补跑拒绝执行（避免并发写同一份产物）")
+        if fd is file_lock.UNSUPPORTED:
+            logger.warning("当前平台无跨进程锁，补跑仅在进程内互斥")
+        try:
+            scheduler = SequentialTaskScheduler()
+            tasks = _task_pipeline(settings, trigger_time)
+            if spec:
+                tasks = [tasks[spec - 1]]
+            scheduler.create_batch(tasks=tasks, trigger_time=trigger_time)
+            await scheduler.run()
+        finally:
+            await asyncio.to_thread(file_lock.release, fd)
+
+
+async def _heartbeat_loop(settings: Settings, cancel_event: threading.Event,
+                          interval_seconds: float) -> None:
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            if cancel_event.is_set():
+                return
+            await asyncio.to_thread(batch_status.record_heartbeat, settings)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[%s] 心跳刷新失败（不影响批次）: %s", settings.profile, exc)
+
+
+async def _run_batch_cycle(settings: Settings) -> None:
+    """一次常驻批次：互斥、心跳与结果状态、每批次清理、超期兜底。"""
+    lock = _lock_for(settings.profile)
+    if lock.locked():
+        logger.error("[%s] 上一批次尚未结束，跳过本次调度（避免批次重叠与重复回传）",
+                     settings.profile)
+        return
+    async with lock:
+        fd = await asyncio.to_thread(file_lock.acquire, settings.lock_path())
+        if fd is None:
+            logger.error("[%s] 另一实例持有批次锁，跳过本次调度（避免重复回传）",
+                         settings.profile)
+            return
+        if fd is file_lock.UNSUPPORTED:
+            logger.warning("[%s] 无跨进程锁，本次调度仅由进程内 asyncio.Lock 保护",
+                           settings.profile)
+        cancel_event = threading.Event()
+        heartbeat_task: asyncio.Task | None = None
+        timed_out = False
+        try:
+            batch_status.record_start(settings)
+            heartbeat_task = asyncio.create_task(
+                _heartbeat_loop(settings, cancel_event, settings.status_heartbeat_seconds))
+            trigger_time = settings.trigger_time(datetime.now())
+            max_seconds = min(compute_batch_budget(settings),
+                              settings.schedule_cycle_seconds() - FINISH_MARGIN_SECONDS)
+            fetch_limit = max(0.0, max_seconds - compute_upload_reserve(settings)
+                              - FINISH_MARGIN_SECONDS)
+            fetch_deadline = datetime.now() + timedelta(seconds=fetch_limit)
+            scheduler = SequentialTaskScheduler()
+            scheduler.create_batch(
+                tasks=_task_pipeline(settings, trigger_time, cancel_event, fetch_deadline),
+                trigger_time=trigger_time,
+            )
+            try:
+                await asyncio.wait_for(scheduler.run(), timeout=max_seconds)
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                timed_out = True
+                batch_status.record_result(settings, "failure", f"批次超期: {exc}")
+                raise
+            except Exception as exc:
+                batch_status.record_result(settings, "failure", exc)
+                raise
+            else:
+                batch_status.record_result(settings, "success")
+        finally:
+            cancel_event.set()
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+            try:
+                await asyncio.to_thread(
+                    cleanup, settings,
+                    tmp_max_age_seconds=max(
+                        TMP_MAX_AGE_SECONDS,
+                        min(compute_batch_budget(settings), 24 * 3600)),
+                    tmp_scope="profile",
+                )
+            except Exception as exc:
+                logger.warning("[%s] 常驻清理失败: %s", settings.profile, exc)
+            if timed_out and settings.cancel_grace_seconds:
+                try:
+                    await asyncio.sleep(settings.cancel_grace_seconds)
+                except asyncio.CancelledError:
+                    pass
+            await asyncio.to_thread(file_lock.release, fd)
+
+
+async def _catch_up_if_missed(settings: Settings, now: datetime | None = None,
+                              attempted: set[str] | None = None) -> None:
+    """月度业务线：本窗口已过触发时刻但本月产物缺失时，启动时立即补跑一次。"""
+    if settings.update_day_of_month is None or not settings.catch_up_on_start:
+        return
+    guard = _CATCH_UP_ATTEMPTED if attempted is None else attempted
+    if settings.profile in guard:
+        return
+    now = now or datetime.now()
+    _, last_day = calendar.monthrange(now.year, now.month)
+    due = datetime(now.year, now.month, min(settings.update_day_of_month, last_day),
+                   settings.update_hour, settings.update_minute, settings.update_second)
+    due += timedelta(seconds=settings.delay_second)
+    if now < due or (now - due).total_seconds() > CATCH_UP_MAX_LATE_SECONDS:
+        return
+    expected = settings.output_path(settings.trigger_time(now))
+    if expected.exists() and expected.stat().st_size > 0:
+        return
+    logger.warning(
+        "[%s] 本窗口触发时刻 %s 已过且产物 %s 缺失，启动时立即补跑一次",
+        settings.profile, due.strftime("%Y-%m-%d %H:%M:%S"), expected.name)
+    guard.add(settings.profile)
+    await _run_batch_cycle(settings)
+
+
+async def run_scheduled(settings: Settings) -> None:
+    await _catch_up_if_missed(settings, attempted=_CATCH_UP_ATTEMPTED)
+
+    async def _cycle():
+        await _run_batch_cycle(settings)
+
+    decorated = schedule_at(
+        hour=settings.update_hour,
+        minute=settings.update_minute,
+        second=settings.update_second,
+        day_of_month=settings.update_day_of_month,
+        heartbeat=lambda: batch_status.record_heartbeat(settings),
+        heartbeat_interval=settings.status_heartbeat_seconds,
+    )(_cycle)
+    await decorated()
+
+
+async def _supervise_profile(settings: Settings) -> None:
+    """单条业务线的监督循环：异常只重启本线，不影响其它业务线。"""
+    backoff = SUPERVISOR_BACKOFF_SECONDS
+    last_failure = time.monotonic()
+    while True:
+        try:
+            await run_scheduled(settings)
+            logger.warning("[%s] 常驻调度正常返回，退出该业务线监督循环", settings.profile)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            now = time.monotonic()
+            if now - last_failure >= SUPERVISOR_RESET_SECONDS:
+                backoff = SUPERVISOR_BACKOFF_SECONDS
+            last_failure = now
+            logger.exception(
+                "[%s] 常驻调度异常，%ss 后仅重启本业务线（不自动补跑失败批次，"
+                "需补跑请执行 --once）: %s", settings.profile, backoff, exc)
+            await asyncio.sleep(backoff)
+            backoff = min(max(backoff * 2, SUPERVISOR_BACKOFF_SECONDS),
+                          SUPERVISOR_MAX_BACKOFF_SECONDS)
+
+
+async def run_all_scheduled(settings_map: dict[str, Settings]) -> None:
+    logger.info("常驻调度启动，同时运行 %d 条业务线：%s",
+                len(settings_map), ", ".join(settings_map))
+    for settings in settings_map.values():
+        batch_status.record_idle(settings)
+    for settings in settings_map.values():
+        logger.info("[%s] 每%s %02d:%02d:%02d 唤起，+ %ds 触发",
+                    settings.profile,
+                    f"月 {settings.update_day_of_month} 日"
+                    if settings.update_day_of_month is not None else "日",
+                    settings.update_hour, settings.update_minute, settings.update_second,
+                    settings.delay_second)
+    await asyncio.gather(*(_supervise_profile(s) for s in settings_map.values()))
+
+
+async def run(settings_map: dict[str, Settings], args: argparse.Namespace) -> None:
+    first = next(iter(settings_map.values()))
+    _MODEL_SEMAPHORE.set(
+        model_quota.build(first.local_output_dir, global_model_concurrency(settings_map)))
+    if args.check:
+        targets = [settings_map[args.profile]] if args.profile else list(settings_map.values())
+        now = datetime.now()
+        for settings in targets:
+            logger.info(
+                "配置自检通过：业务线 %s（%s），调度 %02d:%02d:%02d+%ds，批次 %d，"
+                "输入 %s，输出 %s，示例 %s → %s",
+                settings.profile, settings.profile_obj().description,
+                settings.update_hour, settings.update_minute, settings.update_second,
+                settings.delay_second, settings.batch_size,
+                settings.local_input_dir, settings.local_output_dir,
+                settings.input_filename(now), settings.output_filename(now),
+            )
+        return
+
+    for settings in settings_map.values():
+        settings.ensure_directories()
+
+    cleanup_targets = (
+        [settings_map[args.profile]]
+        if args.once and args.profile in settings_map
+        else list(settings_map.values())
+    )
+    if len(cleanup_targets) == 1:
+        await asyncio.to_thread(cleanup, cleanup_targets[0])
+    else:
+        await asyncio.to_thread(cleanup_many, cleanup_targets)
+
+    if args.cleanup_only:
+        return
+
+    if args.once:
+        if args.profile and args.profile not in settings_map:
+            raise ConfigurationError(
+                f"业务线 {args.profile!r} 未启用（MQ_PROFILES 当前为 {', '.join(settings_map)}）")
+        settings = settings_map[args.profile]
+        trigger_time = parse_trigger_date(args.once)
+        logger.info("单次执行：业务线 %s, date=%s, spec=%s",
+                    settings.profile, trigger_time.date(), args.spec or "全部")
+        await run_pipeline(settings, trigger_time, args.spec)
+        return
+
+    await run_all_scheduled(settings_map)
+
+
+def _classify_failure(exc: BaseException):
+    """沿 BatchFailedError.cause / __cause__ 链找出配置或连接类根因。"""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (ConfigurationError, SftpConnectionError)):
+            return current
+        cause = getattr(current, "cause", None) or current.__cause__
+        current = cause if isinstance(cause, BaseException) else None
+    return None
+
+
+def main(argv: list | None = None) -> int:
+    args = parse_args(argv)
+    configure_logging(args.log_level)
+
+    try:
+        if not args.no_env_file:
+            loaded = apply_env_file(Path(args.env_file) if args.env_file else None)
+            logger.info("已从 .env 加载 %d 项配置", len(loaded))
+        else:
+            logger.info("已跳过 .env，仅使用进程环境变量")
+    except (ConfigurationError, ValueError, OSError) as exc:
+        print(f"配置错误: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        names = resolve_profiles()
+        settings_map = {name: Settings.from_env(profile=name) for name in names}
+        for settings in settings_map.values():
+            settings.validate(strict=not (args.cleanup_only or args.check))
+        if args.profile and args.profile not in settings_map:
+            raise ConfigurationError(
+                f"业务线 {args.profile!r} 未启用（MQ_PROFILES 当前为 {', '.join(names)}）")
+    except (ConfigurationError, ValueError) as exc:
+        print(f"配置错误: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        asyncio.run(run(settings_map, args))
+    except (ConfigurationError, SftpConnectionError) as exc:
+        print(f"配置/连接错误: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        classified = _classify_failure(exc)
+        if classified is not None:
+            print(f"配置/连接错误: {classified}", file=sys.stderr)
+            return 2
+        logger.exception("运行失败")
+        print(f"运行失败: {exc}", file=sys.stderr)
+        return 3
+    return 0

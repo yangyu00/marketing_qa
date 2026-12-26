@@ -1,0 +1,16 @@
+.idea/
+.vscode/
+*.iml
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+inbox/
+output/
+.env
+*.log
+*.part
+*.tmp
+build/
+dist/
+docker_image/

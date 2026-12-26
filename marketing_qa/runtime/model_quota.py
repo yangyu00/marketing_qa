@@ -1,0 +1,94 @@
+"""跨进程模型并发总闸：用 N 个 token 文件 + ``fcntl.flock`` 实现可跨容器共享的配额。
+
+一个模型分块必须先非阻塞拿到一个 token，拿不到就异步退避重试，释放时解锁。
+token 文件位于挂卷内的 ``output/``，常驻与补跑容器看到同一份目录。
+无 fcntl 的平台回落到 ``asyncio.Semaphore``（退化为进程内限流）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+logger = logging.getLogger(__name__)
+
+TOKEN_PREFIX = ".model_quota."
+TOKEN_SUFFIX = ".token"
+POLL_INTERVAL_SECONDS = 0.05
+_LEASE: ContextVar = ContextVar("marketing_qa_model_quota_lease", default=None)
+
+
+@dataclass(frozen=True)
+class _Lease:
+    fd: int | None
+
+
+class CrossProcessQuota:
+    """与 asyncio.Semaphore 同形状的 async context manager。"""
+
+    def __init__(self, directory: Path, limit: int,
+                 poll_interval: float = POLL_INTERVAL_SECONDS):
+        self._directory = Path(directory)
+        self._limit = max(1, int(limit))
+        self._value = self._limit
+        self._poll_interval = poll_interval
+
+    def _try_acquire(self) -> _Lease | None:
+        try:
+            self._directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            logger.warning("模型配额目录不可用，本次请求不限流: %s", exc)
+            return _Lease(None)
+        for index in range(self._limit):
+            path = self._directory / f"{TOKEN_PREFIX}{index}{TOKEN_SUFFIX}"
+            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return _Lease(fd)
+            except BlockingIOError:
+                os.close(fd)
+            except OSError as exc:
+                os.close(fd)
+                logger.warning("模型配额 token 获取异常: %s", exc)
+        return None
+
+    async def acquire(self) -> _Lease:
+        while True:
+            lease = await asyncio.to_thread(self._try_acquire)
+            if lease is not None:
+                return lease
+            await asyncio.sleep(self._poll_interval)
+
+    def release(self, lease: _Lease | None) -> None:
+        if lease is None or lease.fd is None:
+            return
+        try:
+            fcntl.flock(lease.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lease.fd)
+
+    async def __aenter__(self):
+        lease = await self.acquire()
+        _LEASE.set(lease)
+        return self
+
+    async def __aexit__(self, *exc_info) -> None:
+        self.release(_LEASE.get())
+        _LEASE.set(None)
+
+
+def build(directory: Path, limit: int):
+    """按平台能力构造配额；无 fcntl 时回落到进程内信号量。"""
+    if fcntl is None:
+        logger.warning("当前平台不支持 fcntl，模型并发总闸退化为进程内信号量")
+        return asyncio.Semaphore(max(1, int(limit)))
+    return CrossProcessQuota(directory, limit)

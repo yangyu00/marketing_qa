@@ -1,0 +1,177 @@
+marketing_qa 容器运行说明（run.sh 使用手册）
+======================================================
+
+0. 文档口径与唯一事实源
+------------------------
+  本文只讲 run.sh 怎么跑：运行方式、模式、环境变量、端口/挂载口径、
+  容器命名与日志、清理、启动后自检与运行参数验证。
+  部署镜像与配置参数的唯一事实源是本次工程化交付包内的文件；
+  具体参数（Cmd、WorkingDir、挂载、环境变量、模式）均以包体内文件为准。
+
+  项目性质：Python >= 3.11 的批处理常驻服务，入口 python3 -m marketing_qa，
+  常驻同时调度全部启用业务线（默认 marketing 一条）。
+  无 HTTP server、无监听端口、无 HTTP 路由、无聚合型健康端点；
+  容器健康检查由镜像 config 的 HEALTHCHECK 承担，探 PID 1 存活与状态心跳。
+  「主要路由」在本项目等价于 CLI 路径与文件流水线：
+    python3 -m marketing_qa --check / --once DATE --profile marketing [--spec 1|2|3|4]
+    python3 -m marketing_qa --cleanup-only
+    python3 -m unittest discover -s tests -v
+    流水线 sftp_get → generate_qa → retry_on_error → sftp_put
+    （离线回归由假模型注入跑通，不连外部服务）
+
+
+1. 前置条件
+-----------
+  * 镜像已 load 或已 build，docker CLI 与 daemon 可用；
+    自包含归档标签 docker.io/library/marketing_qa:selfcontained（可用 IMAGE 覆盖；
+    PULL_POLICY=never 只用本地已 load 的引用）。
+  * run.sh 放在项目根目录；项目根默认是 run.sh 所在目录（可用
+    PROJECT_ROOT_OVERRIDE 覆盖），容器内工作目录 WORKING_DIR 默认 /app。
+  * 整个项目目录以 -v <项目根>:/app 挂进容器，源码、.env、inbox/、output/
+    都在宿主机；挂卷覆盖镜像内 /app 同名内容，改代码/脚本无需重建镜像。
+  * 项目根由 MQ_PROJECT_ROOT 显式指定时优先，否则等于启动工作目录；
+    容器挂卷运行不安装包，也不需要设置 MQ_PROJECT_ROOT。
+  * 容器名固定为 marketing_qa（CONTAINER_NAME 可覆盖）。
+
+
+2. 准备配置
+-----------
+  * 本交付包按要求自带 .env 实配（8 个生效键，值来自原 config.py）；
+    .env 不进镜像（.dockerignore 排除），运行时随项目根挂卷提供。
+    部署模板 .env.example 只给占位键，.env.full.example 是全量键口径清单。
+    必填 6 项凭据（缺失时配置校验返回退出码 2）：
+      MQ_SFTP_HOST / MQ_SFTP_USER / MQ_SFTP_PASSWORD
+      MQ_MODEL_BASE_URL / MQ_MODEL_NAME / MQ_MODEL_KEY
+    业务线启用集合 MQ_PROFILES（默认 marketing），MQ_SFTP_PORT 默认 22；
+    其余平台级键见 .env.full.example 参考清单。
+    凭据由应用 config/env.py 在启动时读取，进程环境变量优先于 .env；
+    自定义 .env 路径用 MARKETING_QA_ENV_FILE 指定，run.sh 会注入 -e，
+    使 CLI 与 HEALTHCHECK 短命进程读到同一份路径口径；
+    --env-file 只影响当前 CLI 进程，适合一次性自检 / 补跑。
+  * 契约键（命名/调度/轮询/目录/类型集合）由
+    marketing_qa/profiles/marketing/__init__.py::SETTING_DEFAULTS 定死，
+    出现在 .env 或进程环境里会直接报配置错（退出码 2）。
+  * 环境变量清单（run.sh 读取，全部可覆盖）：
+      IMAGE, CONTAINER_NAME, WORKING_DIR, PROJECT_ROOT_OVERRIDE,
+      DETACH, SECCOMP_OPT, TZ, STARTUP_CHECK_SECONDS,
+      MQ_RUN_LOG, RUN_LOG_MAX_BYTES, RESTART_POLICY,
+      DOCKER_LOG_LIMIT, DOCKER_LOG_MAX_SIZE, DOCKER_LOG_MAX_FILE,
+      MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD, MARKETING_QA_ENV_FILE, PULL_POLICY
+      全局选项 --seccomp <值> 与 SECCOMP_OPT 等价。
+  * 未设置或留空时由 run.sh 的变量赋值行回落默认值（见 usage() 与第 7 节参数速查）；
+    DETACH 只允许 0/1、STARTUP_CHECK_SECONDS 只允许非负整数，越界以退出码 2 退出。
+  * 端口解析口径「命令行 > .env > 默认」在本项目没有落点：
+    没有进程监听端口，MQ_SFTP_PORT 与 MQ_MODEL_BASE_URL 里的端口都是出站对端端口，
+    因此 run.sh 不解析端口、不拼 -p；-e TZ=${TZ_VALUE} 固定注入，默认 Asia/Shanghai。
+
+
+3. 用 run.sh 启动
+-----------------
+  ./run.sh [--seccomp unconfined|0|<profile.json>] [模式] [参数...]
+
+  模式（与 usage() 一一对应）：
+    schedule/all    默认：后台启动常驻调度，同时运行全部启用业务线
+    once YYYY-MM-DD 立即跑一次流水线，必带 --profile marketing，可加 --spec 1|2|3|4
+    check           python3 -m marketing_qa --check 离线自检，可透传 --profile
+    cli <参数...>    透传参数给 python3 -m marketing_qa
+    exec <命令...>   透传任意命令覆盖 CMD
+    cleanup         python3 -m marketing_qa --cleanup-only 保留期清理
+    test            python3 -m unittest discover -s tests -v 离线回归
+    shell           进入 /bin/sh（仅标准 Dockerfile 镜像有 shell）
+    logs            跟踪常驻容器日志（docker logs -f，不停容器）
+    stop            归档日志后停止并删除常驻容器（释放容器名）
+    help            显示 usage()
+
+  --spec 四步含义：1=sftp_get，2=generate_qa，3=retry_on_error，4=sftp_put。
+
+  DETACH 默认 1（后台）：docker run -d，不加 --rm，失败时容器与日志都保留；
+  DETACH=0 为前台：加 --rm -i [-t]，退出即清理。
+  一次性/交互模式（once/check/cli/exec/cleanup/test/shell）在未显式设 DETACH 时
+  自动保持前台；需要后台跑一次性任务请显式 DETACH=1。
+  示例：
+    ./run.sh
+    DETACH=0 ./run.sh schedule
+    IMAGE=<镜像ID> ./run.sh check   # 用 ID 直跑，绕开 tag 解析歧义
+    ./run.sh once 2026-12-24 --profile marketing --spec 2
+    ./run.sh check --profile marketing
+    ./run.sh exec python3 -c 'import os;print(os.getuid(),os.getgid())'
+    ./run.sh test
+    ./run.sh logs
+    ./run.sh stop
+
+
+4. 容器命名、日志与清理
+------------------------
+  * 常驻容器名固定 CONTAINER_NAME（默认 marketing_qa）；一次性/交互模式自动使用
+    <CONTAINER_NAME>-task-<时间戳>-<PID> 的独立名字，不占常驻容器名。
+  * prepare_name：同名常驻容器 running 时拒绝启动（提示用 ./run.sh logs 或 stop）；
+    exited 时先 archive_logs 再清理，然后继续启动。
+  * archive_logs 把 docker logs --timestamps 追加到挂载卷内持久文件
+    MQ_RUN_LOG（默认 <项目根>/output/run.log），容器删掉数据不丢；
+    trim_run_log 在超过 RUN_LOG_MAX_BYTES（默认 20 MiB）时只保留最近一半。
+  * 后台模式不使用 --rm：排查用 ./run.sh logs 或 less output/run.log；
+    排查完 ./run.sh stop，下次 ./run.sh 会归档旧日志再重建。
+  * 长驻模式带 --restart <RESTART_POLICY>（默认 unless-stopped）与
+    --log-opt max-size/max-file 轮转（DOCKER_LOG_LIMIT=0 可关闭）。
+  * 应用侧保留期清理与容器日志轮转相互独立：启动前 / --cleanup-only 由
+    cleanup_many 一次扫描覆盖主产物与 _ERROR/_SKIP/_ERROR_BAK 明细；
+    常驻每批次收尾由 cleanup 按业务线隔离回收残留。
+
+
+5. 端口口径
+-----------
+  与端口无关但会注入的是 -e TZ=${TZ_VALUE}（默认 Asia/Shanghai），
+  调度时刻与文件名内 14 位时间戳按进程本地时间计算。
+
+
+6. 进程结构与启动后自检
+------------------------
+  * 常驻容器内 PID 1 为 python3 -m marketing_qa，同时调度全部启用业务线，
+    每条业务线独立监督、异常隔离；HEALTHCHECK 另起短命进程探 PID 1 与状态心跳。
+  * HEALTHCHECK 指令为 --interval=60s --timeout=20s --start-period=10s --retries=3，
+    执行 python3 -m marketing_qa.runtime.healthcheck：先核 PID 1 命令行，再按各线
+    heartbeat_at 与 stale_seconds 判定，连续失败阈值由
+    MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD 控制（默认 0 关闭，避免一条线失败
+    触发整容器重启）。
+  * 状态文件 output/.batch.<线>.status 记录 phase / heartbeat_at / last_result /
+    last_error / consecutive_failures；常驻批次失败不退出进程，编排层按此告警。
+  * 自检与排障命令：
+      ./run.sh check                     # 配置摘要（不创建目录、不连外部服务）
+      ./run.sh test                      # 全离线 unittest 套件
+      ./run.sh once 2026-12-24 --profile marketing --spec 2   # 只跑生成阶段
+      ./run.sh exec python3 -m marketing_qa.runtime.healthcheck
+      python3 scripts/alert_status.py    # 按状态文件输出告警
+
+
+7. 参数速查
+-----------
+  IMAGE=docker.io/library/marketing_qa:selfcontained
+  CONTAINER_NAME=marketing_qa           WORKING_DIR=/app
+  DETACH=1                             SECCOMP_OPT=unconfined
+  TZ=Asia/Shanghai                     STARTUP_CHECK_SECONDS=3
+  PULL_POLICY=never                    RESTART_POLICY=unless-stopped
+  MQ_RUN_LOG=<项目根>/output/run.log  RUN_LOG_MAX_BYTES=20971520
+  DOCKER_LOG_LIMIT=1                   DOCKER_LOG_MAX_SIZE=10m
+  DOCKER_LOG_MAX_FILE=3
+  MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD=0（默认关闭）
+  MARKETING_QA_ENV_FILE=...（自定义 .env 路径，CLI 与 HEALTHCHECK 同源）
+
+  退出码：0 成功；2 配置/连接错误（含 .env 读取失败、契约键覆盖、认证失败）；
+          3 运行失败（带 traceback）。常驻模式的批次异常由监督循环吞掉，
+          退出码 3 不适用于这条链路，结果读 .batch.<线>.status。
+
+
+8. 常见排障
+-----------
+  * 启动即退出码 2：先看日志里的「配置错误」，多半是 6 项凭据缺失、
+    契约键写进了 .env、或数值越界；用 ./run.sh check 复核摘要。
+  * 取数长时间轮询：`F09243{YYYYMMDD}000000.AVL` 由上游放到远端目录，
+    sftp_get 按 600s 间隔最多 120 次；耗尽抛 SftpFetchError，
+    常驻只重启本线，--once 以退出码 3 结束。
+  * 质检结果大量为空：模型降级或解析失败的行进 ERROR 明细，由
+    retry_on_error 有限轮重分析；占比超过 MQ_MAX_EMPTY_QA_RATIO 时批次直接失败、
+    不回传，避免把空结果交给下游。
+  * 回传中断：认证/信道类故障快速失败（退出码 2），连接暂不可用与传输中断
+    按 MQ_UPLOAD_RETRY_TIMES 重试；远端 .part 残留需由远端侧保留策略处理。
+  * 产物没落正式名：检查 output/ 下是否有 .part 残留（1 小时内受保护），
+    以及 .batch.marketing.lock 是否被另一实例持有（补跑会拒绝执行）。
