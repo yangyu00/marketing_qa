@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime
 
 from marketing_qa.config import settings as cfg
-from marketing_qa.config.settings import ConfigurationError, Settings, resolve_profiles
+from marketing_qa.config.settings import ConfigurationError, Settings, resolve_profile
 from marketing_qa.contract.qa_io import OUTPUT_FIELDS
 
 
@@ -54,7 +54,7 @@ class SettingsTest(unittest.TestCase):
                          "/ftpdata2/data_reverse/wangsi/F0924320261224000000.AVL")
         self.assertEqual(s.remote_output_path(t),
                          "/ftpdata2/data_reverse/wangsi/WA029620261224000000.csv")
-        self.assertEqual(s.lock_path().name, ".batch.marketing.lock")
+        self.assertEqual(s.lock_path().name, ".batch.lock")
 
     def test_transport_config_keys(self):
         s = Settings.default()
@@ -62,7 +62,7 @@ class SettingsTest(unittest.TestCase):
         required = {
             "trigger_time", "PROFILE", "PROMPT_REGISTRY", "PROMPT_KEY", "TYPE_IDS",
             "BATCH_SIZE", "RETRY_ROUNDS", "RETRY_INTERVAL_SECONDS",
-            "INTERVAL_SECONDS", "RETRY_TIMES", "UPLOAD_RETRY_TIMES",
+            "INTERVAL_SECONDS", "UPLOAD_RETRY_TIMES",
             "UPLOAD_INTERVAL_SECONDS", "INPUT_COLUMN_COUNT",
             "OUTPUT_COLUMN_COUNT", "INPUT_PATH", "OUTPUT_PATH", "ERROR_PATH",
             "ERROR_BAK_PATH", "SKIP_PATH", "REMOTE_INPUT_PATH", "REMOTE_OUTPUT_PATH",
@@ -72,6 +72,8 @@ class SettingsTest(unittest.TestCase):
             "MAX_EMPTY_QA_RATIO",
         }
         self.assertEqual(required, set(conf))
+        # 生效轮询次数由批次预算派生，不在配置投影里，避免名义/生效双口径
+        self.assertNotIn("RETRY_TIMES", conf)
         self.assertEqual(conf["INPUT_COLUMN_COUNT"], 38)
         self.assertEqual(conf["OUTPUT_COLUMN_COUNT"], len(OUTPUT_FIELDS))
         self.assertEqual(len(conf["TYPE_IDS"]), 9)
@@ -104,12 +106,13 @@ class SettingsTest(unittest.TestCase):
                          datetime(2026, 12, 24, 1, 10))
         self.assertEqual(s.schedule_cycle_seconds(), 24 * 3600)
 
-    def test_resolve_profiles(self):
-        self.assertEqual(resolve_profiles({}), ("marketing",))
-        self.assertEqual(resolve_profiles({"MQ_PROFILES": "marketing,marketing"}),
-                         ("marketing",))
+    def test_resolve_profile_is_single_line(self):
+        self.assertEqual(resolve_profile({}), "marketing")
+        self.assertEqual(resolve_profile({"MQ_PROFILES": "marketing"}), "marketing")
         with self.assertRaises(ConfigurationError):
-            resolve_profiles({"MQ_PROFILES": "nope"})
+            resolve_profile({"MQ_PROFILES": "nope"})
+        with self.assertRaises(ConfigurationError):
+            resolve_profile({"MQ_PROFILES": "marketing,other"})
 
     def test_declaration_tables_cover_dataclass_fields(self):
         declared = {spec.attr for spec in cfg._SETTINGS_FIELDS} | \

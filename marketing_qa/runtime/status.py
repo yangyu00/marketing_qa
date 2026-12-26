@@ -2,9 +2,12 @@
 
 常驻模式下监督循环会吞掉批次异常，进程不退出、退出码 3 与 RestartCount 都不会
 出现，HEALTHCHECK 若只探 PID 1 就会长期显示 healthy。本模块在 ``output/`` 下维护
-一份 ``.batch.<业务线>.status``：批次开始写 ``phase=running``，期间按
+一份 ``.batch.status``：批次开始写 ``phase=running``，期间按
 ``MQ_STATUS_HEARTBEAT_SECONDS`` 刷新心跳；收尾写 last_result / last_error /
 consecutive_failures。写入一律 best-effort，绝不因可观测性影响批次。
+
+单线收敛后只有一份固定名状态文件；分片仅按**执行者**区分（常驻 / 补跑），
+不再做分片。
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ from marketing_qa.common.atomic_io import atomic_text_write
 
 logger = logging.getLogger(__name__)
 
-STATUS_PREFIX = ".batch."
+STATUS_PREFIX = ".batch"
 STATUS_SUFFIX = ".status"
 DEFAULT_STALE_SECONDS = 300
 # 常驻写入侧使用无后缀分片；一次性补跑用独立分片，结束后移除，避免
@@ -29,13 +32,13 @@ STATUS_OWNER_ONCE = "once"
 
 
 def status_path(settings, owner: str = STATUS_OWNER_RESIDENT) -> Path:
-    """本业务线状态文件（与锁文件同目录、不同后缀，互不干扰）。
+    """状态文件（与锁文件同目录、不同后缀，互不干扰）。
 
-    ``owner`` 区分执行者：常驻为 ``.batch.<线>.status``，补跑为
-    ``.batch.<线>.once.status``，两者都命中 status_glob()。
+    ``owner`` 区分执行者：常驻为 ``.batch.status``，补跑为
+    ``.batch.once.status``，两者都命中 status_glob()。
     """
-    suffix = "" if owner == STATUS_OWNER_RESIDENT else f".{owner}"
-    return settings.local_output_dir / f"{STATUS_PREFIX}{settings.profile}{suffix}{STATUS_SUFFIX}"
+    middle = "" if owner == STATUS_OWNER_RESIDENT else f".{owner}"
+    return settings.local_output_dir / f"{STATUS_PREFIX}{middle}{STATUS_SUFFIX}"
 
 
 def status_glob() -> str:
@@ -139,27 +142,25 @@ def record_result(settings, result: str, error: BaseException | str | None = Non
 
 
 # ---- 编排侧共用口径：目录解析与告警判定只在此定义一次 ----
-_PATH_ENV_KEYS = ("MQ_PROFILES", "MQ_LOCAL_OUTPUT_DIR")
+_PATH_ENV_KEYS = ("MQ_LOCAL_OUTPUT_DIR",)
 
 
 def configured_status_dirs(root: Path | None = None) -> list[Path]:
     """状态目录唯一解析点，供 HEALTHCHECK 与 scripts/alert_status.py 共用。
 
     合并 .env 与进程环境中的路径键，显式 root 优先；目录拼接直接复用
-    ``config.settings.resolve_local_dir``（与写入侧同一份规则），不再为 root
-    分支另写一份，也不必为取一个目录构造整套 Settings。
+    ``config.settings.resolve_local_dir``（与写入侧同一份规则），单线口径下
+    只有一份状态目录，不必构造整套 Settings 或循环启用集合。
     """
     from marketing_qa.config.env import env_file_path, parse_env_file
-    from marketing_qa.config.settings import PROJECT_ROOT, resolve_local_dir, resolve_profiles
+    from marketing_qa.config.settings import PROJECT_ROOT, resolve_local_dir
 
     env = {key: value for key, value in parse_env_file(env_file_path()).items()
            if key in _PATH_ENV_KEYS}
     env.update({key: value for key, value in os.environ.items()
                 if key in _PATH_ENV_KEYS})
     base = Path(root) if root is not None else PROJECT_ROOT
-    return list(dict.fromkeys(
-        resolve_local_dir(env, "MQ_LOCAL_OUTPUT_DIR", base=base)
-        for _ in resolve_profiles(env)))
+    return [resolve_local_dir(env, "MQ_LOCAL_OUTPUT_DIR", base=base)]
 
 
 def _orphan_once_shard(path: Path, now: datetime) -> bool:
@@ -202,7 +203,7 @@ def collect_statuses(root: Path | None = None,
 
 def status_alerts(root: Path | None = None, now: datetime | None = None,
                   consecutive_threshold: int | None = None) -> list[str]:
-    """统一的心跳陈旧 / 连续失败判定；空列表表示全部业务线正常。
+    """统一的心跳陈旧 / 连续失败判定；空列表表示状态正常。
 
     consecutive_threshold 为 None 时只判心跳（HEALTHCHECK 默认关闭连续失败阈值），
     设为 N 时连续失败达到 N 次即告警，并附带补跑建议。
@@ -235,5 +236,5 @@ def status_alerts(root: Path | None = None, now: datetime | None = None,
             if failures >= consecutive_threshold:
                 alerts.append(
                     f"{name} 连续失败 {failures} 次: {data.get('last_error')}"
-                    "（建议 --once --profile <业务线> 补跑）")
+                    "（建议 ./run.sh once <日期> 补跑）")
     return alerts

@@ -1,10 +1,9 @@
-"""按业务线的模型并发总闸：用 N 个 token 文件 + ``fcntl.flock`` 实现可跨容器共享的配额。
+"""模型并发总闸：用 N 个 token 文件 + ``fcntl.flock`` 实现可跨容器共享的配额。
 
 一次模型请求必须先非阻塞拿到一个 token，拿不到就异步递增退避重试，释放时解锁。
-token 文件位于挂卷内的 ``output/``，常驻与补跑容器看到同一份目录。
-每条业务线持有独立的一组 token（文件名带业务线名），互不均占额度；同一业务线的
-常驻与补跑容器共享同一组 token。无 fcntl 的平台回落到 ``asyncio.Semaphore``
-（退化为进程内限流）。
+token 文件位于挂卷内的 ``output/``，常驻与补跑容器看到同一份目录；单线收敛后
+只有一组固定命名的 token（``.model_quota.<index>.token``），不再做分片。
+无 fcntl 的平台回落到 ``asyncio.Semaphore``（退化为进程内限流）。
 """
 
 from __future__ import annotations
@@ -27,22 +26,22 @@ TOKEN_PREFIX = ".model_quota."
 TOKEN_SUFFIX = ".token"
 POLL_INTERVAL_SECONDS = 0.05
 _LEASE: ContextVar = ContextVar("marketing_qa_model_quota_lease", default=None)
-# 批次入口按业务线构造一次，整条执行链路（常驻 / 补跑）共享这张表
-MODEL_QUOTAS: ContextVar = ContextVar("marketing_qa_model_quotas", default={})
+# 批次入口构造一次，整条执行链路（常驻 / 补跑）共享这一个配额对象
+MODEL_QUOTA: ContextVar = ContextVar("marketing_qa_model_quota", default=None)
 
 
 class ModelQuotaTimeoutError(asyncio.TimeoutError):
     """等待跨进程配额 token 超过上限；继承 TimeoutError，沿用客户端超时分支。"""
 
 
-def set_quotas(quotas: dict) -> None:
-    """登记本进程各业务线的配额对象（按线独立）。"""
-    MODEL_QUOTAS.set(dict(quotas))
+def set_quota(quota) -> None:
+    """登记本进程的请求级配额对象。"""
+    MODEL_QUOTA.set(quota)
 
 
-def quota_for(profile: str):
-    """取某条业务线的请求级配额；未登记时回落客户端自带的进程内信号量。"""
-    return MODEL_QUOTAS.get().get(profile)
+def quota():
+    """取请求级配额；未登记时回落客户端自带的进程内信号量。"""
+    return MODEL_QUOTA.get()
 
 
 @dataclass(frozen=True)
@@ -53,18 +52,16 @@ class _Lease:
 class CrossProcessQuota:
     """与 asyncio.Semaphore 同形状的 async context manager。"""
 
-    def __init__(self, directory: Path, limit: int, name: str = "",
+    def __init__(self, directory: Path, limit: int,
                  poll_interval: float = POLL_INTERVAL_SECONDS,
                  acquire_timeout: float | None = None):
         self._directory = Path(directory)
         self._limit = max(1, int(limit))
-        self._name = (name or "").strip()
         self._poll_interval = poll_interval
         self._acquire_timeout = acquire_timeout
 
     def _token_path(self, index: int) -> Path:
-        stem = f"{self._name}." if self._name else ""
-        return self._directory / f"{TOKEN_PREFIX}{stem}{index}{TOKEN_SUFFIX}"
+        return self._directory / f"{TOKEN_PREFIX}{index}{TOKEN_SUFFIX}"
 
     def _try_acquire(self) -> _Lease | None:
         try:
@@ -100,8 +97,8 @@ class CrossProcessQuota:
             if lease is not None:
                 return lease
             if deadline is not None and loop.time() >= deadline:
-                message = (f"[{self._name or 'default'}] 等待模型配额 token 超时 "
-                           f"{self._acquire_timeout}s，limit={self._limit}")
+                message = (f"等待模型配额 token 超时 {self._acquire_timeout}s，"
+                           f"limit={self._limit}")
                 logger.error("%s", message)
                 raise ModelQuotaTimeoutError(message)
             await asyncio.sleep(delay)
@@ -125,11 +122,9 @@ class CrossProcessQuota:
         _LEASE.set(None)
 
 
-def build(directory: Path, limit: int, name: str = "",
-          acquire_timeout: float | None = None):
-    """按平台能力构造某条业务线的配额；无 fcntl 时回落到进程内信号量。"""
+def build(directory: Path, limit: int, acquire_timeout: float | None = None):
+    """按平台能力构造配额；无 fcntl 时回落到进程内信号量。"""
     if fcntl is None:
         logger.warning("当前平台不支持 fcntl，模型并发总闸退化为进程内信号量")
         return asyncio.Semaphore(max(1, int(limit)))
-    return CrossProcessQuota(directory, limit, name=name,
-                             acquire_timeout=acquire_timeout)
+    return CrossProcessQuota(directory, limit, acquire_timeout=acquire_timeout)

@@ -60,8 +60,13 @@ class DocConsistencyTest(unittest.TestCase):
             self.assertRegex(text, rf"(?m)^#\s*{key}=", f"{key} 应注释化并标注查阅用途")
 
     def test_contract_keys_documented(self):
+        """逐行解析注释示例键，与 contract_fields() 派生集合直接比对。"""
         text = (ROOT / ".env.full.example").read_text(encoding="utf-8")
-        documented = set(re.findall(r"#\s*(MQ_[A-Z_]+)=", text))
+        documented = set()
+        for line in text.splitlines():
+            matched = re.match(r"\s*#\s*(MQ_[A-Z_]+)=", line)
+            if matched:
+                documented.add(matched.group(1))
         from marketing_qa.config import settings as cfg
         expected = {cfg._KEY_BY_ATTR[attr] for attr in contract_fields()
                     if attr in cfg._KEY_BY_ATTR}
@@ -69,21 +74,40 @@ class DocConsistencyTest(unittest.TestCase):
                         f"契约键未在清单中列出: {sorted(expected - documented)}")
 
     def test_requirements_are_pinned(self):
+        """结构化校验：逐行精确锁定、pyproject 动态取依赖、包名确有惰性导入。
+
+        不再断言「依赖恰好 N 行」，避免正常加依赖时守卫先红。
+        """
         lines = [line.strip() for line in
                  (ROOT / "requirements.txt").read_text().splitlines()
                  if line.strip()]
-        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines)
         for line in lines:
             self.assertRegex(line, r"^[a-z0-9_-]+==[0-9.]+$")
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('dependencies = {file = ["requirements.txt"]}', pyproject)
         self.assertIn("marketing_qa.__version__", pyproject)
+        source = "\n".join(path.read_text(encoding="utf-8")
+                           for path in (ROOT / "marketing_qa").rglob("*.py"))
+        for line in lines:
+            name = line.split("==", 1)[0]
+            self.assertIn(f"import {name}", source,
+                          f"{name} 在 requirements.txt 但源码未惰性导入")
 
     def test_readme_sections(self):
+        """结构化校验：章节标题、表格列头与真实配置键声明表，而非零散关键词。"""
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        for keyword in ("工程化现状总览", "目录结构", "配置", "数据契约",
-                        "提示词", "测试", ".env"):
-            self.assertIn(keyword, readme, keyword)
+        for header in ("## 1. 工程化现状总览", "## 2. marketing 业务线做什么",
+                       "## 3. 目录结构", "## 4. 配置",
+                       "## 5. 长期运行与故障恢复", "## 6. 测试与运行"):
+            self.assertIn(header, readme, header)
+        self.assertIn("| 项 | 现状 |", readme)
+        self.assertIn("| 分组 | 键 | 默认 | 说明 |", readme)
+        from marketing_qa.config import settings as cfg
+        documented = set(re.findall(r"MQ_[A-Z_]+", readme))
+        self.assertTrue(set(cfg._KEY_BY_ATTR.values()).issubset(documented),
+                        f"README 配置表缺少: "
+                        f"{sorted(set(cfg._KEY_BY_ATTR.values()) - documented)}")
         how = (ROOT / "how_to_run.txt").read_text(encoding="utf-8")
         self.assertIn("--spec 1|2|3|4", how)
 

@@ -27,7 +27,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 # 仓库内无 HTTP server / 无监听端口 / 无路由：MQ_SFTP_PORT 与
 # MQ_MODEL_BASE_URL 中的端口都是出站对端端口，故不写 EXPOSE，也不做 -p 映射。
-# 健康检查 = PID 1 仍为 marketing_qa + 每条业务线 .batch.<线>.status 心跳未陈旧；
+# 健康检查 = PID 1 仍为 marketing_qa + 状态分片心跳未陈旧且状态目录存在；
 # 不探外部依赖可达性，不依赖镜像内 shell（exec 形式）。
 HEALTHCHECK --interval=60s --timeout=20s --start-period=10s --retries=3 \
     CMD ["python3", "-m", "marketing_qa.runtime.healthcheck"]
@@ -36,5 +36,5 @@ HEALTHCHECK --interval=60s --timeout=20s --start-period=10s --retries=3 \
 # 非 root 属运行时参数，不写进镜像 config 的覆盖值。
 USER 0:0
 
-# 常驻启动运行 marketing 业务线（MQ_PROFILES 默认 marketing）
+# 常驻启动运行固定单业务线 marketing（不存在启用集合）
 CMD ["python3", "-m", "marketing_qa"]

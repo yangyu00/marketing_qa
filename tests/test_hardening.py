@@ -1,4 +1,4 @@
-"""整改回归守卫：输出定长契约、按线配额、统一批次链路、状态分片与远端残留。"""
+"""整改回归守卫：输出定长契约、单线配额、统一批次链路、状态分片与远端残留。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ from unittest.mock import patch
 from marketing_qa import cli
 from marketing_qa.clients import sftp_client
 from marketing_qa.config.settings import Settings
-from marketing_qa.contract.qa_io import OUTPUT_FIELDS, QaInput, QaOutput, escape_output_value
+from marketing_qa.contract.qa_io import (
+    INPUT_COLUMN_COUNT,
+    OUTPUT_FIELDS,
+    QaInput,
+    QaOutput,
+    escape_output_value,
+)
 from marketing_qa.prompts.base import PromptPackage
 from marketing_qa.runtime import batch, budget, model_quota
 from marketing_qa.runtime import status as batch_status
@@ -44,7 +50,7 @@ class OutputContractTest(unittest.TestCase):
         self.assertNotIn("\r", line)
         self.assertIn("\\t", line)
         self.assertIn("\\n", line)
-        self.assertEqual(len(line.split("\t")), 38)
+        self.assertEqual(len(line.split("\t")), INPUT_COLUMN_COUNT)
 
     def test_escape_is_idempotent_on_plain_values(self):
         self.assertEqual(escape_output_value("合理"), "合理")
@@ -60,39 +66,32 @@ class OutputContractTest(unittest.TestCase):
         self.assertEqual(len(str(out).split("\t")), len(OUTPUT_FIELDS))
 
 
-class PerProfileQuotaTest(unittest.TestCase):
-    def test_token_files_are_isolated_by_profile(self):
+class SingleQuotaTest(unittest.TestCase):
+    def test_token_files_use_fixed_names(self):
         with tempfile.TemporaryDirectory() as tmp:
-            a = model_quota.build(Path(tmp), 2, name="marketing")
-            b = model_quota.build(Path(tmp), 3, name="other")
-            if isinstance(a, asyncio.Semaphore):
+            quota = model_quota.build(Path(tmp), 2)
+            if isinstance(quota, asyncio.Semaphore):
                 self.skipTest("平台无 fcntl")
 
             async def use():
-                async with a:
-                    pass
-                async with b:
+                async with quota:
                     pass
 
             asyncio.run(use())
             names = sorted(p.name for p in Path(tmp).glob(".model_quota.*.token"))
-            self.assertEqual(names, [".model_quota.marketing.0.token",
-                                     ".model_quota.other.0.token"])
+            self.assertEqual(names, [".model_quota.0.token"])
 
-    def test_quota_for_returns_registered_profile(self):
+    def test_quota_returns_registered_object(self):
         token = object()
-        model_quota.set_quotas({"marketing": token})
+        model_quota.set_quota(token)
         try:
-            self.assertIs(model_quota.quota_for("marketing"), token)
-            self.assertIsNone(model_quota.quota_for("other"))
+            self.assertIs(model_quota.quota(), token)
         finally:
-            model_quota.set_quotas({})
+            model_quota.set_quota(None)
 
-    def test_global_limit_is_sum_of_profile_limits(self):
+    def test_global_limit_is_the_single_line_limit(self):
         s = Settings.default()
-        settings_map = {"marketing": s}
-        self.assertEqual(sum(x.model_concurrency for x in settings_map.values()),
-                         s.model_concurrency)
+        self.assertEqual(s.model_concurrency, 5)
 
 
 class BudgetHardeningTest(unittest.TestCase):
@@ -191,6 +190,27 @@ class StatusShardTest(unittest.TestCase):
             batch_status.remove_status(s, owner="once")
             self.assertEqual(len(batch_status.collect_statuses(root)), 1)
             self.assertTrue(batch_status.status_path(s).exists())
+
+    def test_lock_conflict_is_alertable(self):
+        """补跑被锁拒绝也要留下 once 分片，供 ./run.sh alert 读到原因。"""
+        from marketing_qa.runtime import lock as file_lock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s = _settings(root)
+            fd = file_lock.acquire(s.lock_path())
+            if fd is file_lock.UNSUPPORTED:
+                self.skipTest("平台无 fcntl")
+            try:
+                with self.assertRaises(file_lock.BatchLockError):
+                    asyncio.run(batch.execute_batch(
+                        s, datetime(2026, 12, 24), strict=True,
+                        status_owner=batch_status.STATUS_OWNER_ONCE,
+                        observe=False, cleanup_after=False))
+                alerts = batch_status.status_alerts(
+                    root, datetime.now(), consecutive_threshold=1)
+                self.assertTrue(any("补跑拒绝执行" in a for a in alerts))
+            finally:
+                file_lock.release(fd)
 
     def test_once_failure_is_alertable(self):
         with tempfile.TemporaryDirectory() as tmp:

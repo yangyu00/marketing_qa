@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from marketing_qa.contract.avl_reader import read_fixed_field_tsv
+from marketing_qa.contract.qa_io import INPUT_COLUMN_COUNT
 
 ROOT = Path(__file__).resolve().parent.parent
 SAMPLE = ROOT / "io_samples" / "marketing" / "F0924320261224000000.AVL"
@@ -47,7 +48,7 @@ class AvlReaderTest(unittest.TestCase):
     def test_sample_contract(self):
         rows = self._rows(SAMPLE.read_text(encoding="utf-8"), num_fields=38, chunksize=2)
         self.assertEqual(len(rows), 6)
-        self.assertTrue(all(len(r) == 38 for r in rows))
+        self.assertTrue(all(len(r) == INPUT_COLUMN_COUNT for r in rows))
         self.assertEqual([r[0][:3] for r in rows],
                          ["301", "401", "302", "101", "103", "102"])
         # 样例刻意包含字段内换行：物理行数多于逻辑记录数

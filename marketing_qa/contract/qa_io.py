@@ -36,6 +36,12 @@ OUTPUT_FIELDS = BASE_OUTPUT_FIELDS + RES_FIELDS
 BASE_INPUT_FIELDS = ("type_", "op_time", "product_no", "city_name", "flow_num",
                      "seat_text", "user_text")
 
+# ---- 列数唯一事实源：38 列由组成项派生，全项目不再硬编码 38 ----
+# 输入 = 7 个基础列 + 31 个扩展槽；输出 = 8 个基础列 + 30 个结果列
+INPUT_EXTENSION_SLOTS = 31
+INPUT_COLUMN_COUNT = len(BASE_INPUT_FIELDS) + INPUT_EXTENSION_SLOTS
+OUTPUT_COLUMN_COUNT = len(OUTPUT_FIELDS)
+
 
 class QaInput:
     """一行输入：保存归一化后的全部字段，不做任何隐式类型转换。"""

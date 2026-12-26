@@ -11,10 +11,12 @@
 - ``_SETTINGS_FIELDS`` / ``_MODEL_FIELDS`` / ``_SFTP_FIELDS`` 只声明键名与类型，
   默认值由 ``dataclasses.fields()`` 派生。
 - 项目根由 ``_resolve_project_root()`` 唯一解析：显式 ``MQ_PROJECT_ROOT`` >
-  含 ``pyproject.toml`` 的包根 > cwd；模块导入时求值，早于 ``apply_env_file()``，
-  故 ``MQ_PROJECT_ROOT`` 只能来自进程环境变量。
-- ``transport_config()`` 是流水线任务唯一的运行时配置来源，含已解析好的全部路径
-  与客户端回落分支所需的所有键（如 ``MODEL_CONCURRENCY``）。
+  含 ``pyproject.toml`` 的包根 > 同样含 ``pyproject.toml`` 的 cwd > 包根。
+  模块导入时求值，早于 ``apply_env_file()``，故 ``MQ_PROJECT_ROOT`` 只能来自进程环境。
+- 单线口径：``PROFILE_NAME`` 固定为 marketing，不存在启用集合、按线分片或
+  ``MQ_PROFILE`` 单数开关；历史 ``MQ_PROFILES`` 键只接受同名值，见 ``resolve_profile``。
+- ``transport_config()`` 是流水线任务唯一的运行时配置来源，只投影静态值；
+  由批次预算派生的生效轮询次数在 ``runtime/batch.py::task_pipeline`` 注入。
 """
 
 from __future__ import annotations
@@ -24,11 +26,10 @@ import logging
 import os
 from dataclasses import MISSING, dataclass, field
 from datetime import datetime, timedelta
-from functools import lru_cache
 from pathlib import Path
 from typing import Mapping, Optional
 
-from marketing_qa.profiles import DEFAULT_PROFILE, PROFILE_NAMES, get_profile
+from marketing_qa.profiles import MARKETING_PROFILE, PROFILE_NAME
 
 from .defaults import PLATFORM_SETTING_DEFAULTS
 
@@ -37,10 +38,11 @@ _PACKAGE_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 def _resolve_project_root() -> Path:
-    """项目根唯一解析点：显式 MQ_PROJECT_ROOT > 含 pyproject.toml 的包根 > cwd。
+    """项目根唯一解析点：显式 MQ_PROJECT_ROOT > 含 pyproject.toml 的包根 > cwd > 包根。
 
     包根优先于 cwd：从外部目录启动或安装到 site-packages 后，.env / inbox /
-    output 仍落在同一份项目布局里；仅当源码不在标准布局时才回落 cwd。
+    output 仍落在同一份项目布局里；仅当 cwd 本身就是另一份项目布局时才用 cwd，
+    避免「脱离项目根启动」静默漂移到任意目录下的 .env / output。
     MQ_PROJECT_ROOT 在模块导入时求值，早于 apply_env_file()，仍只能来自进程环境。
     """
     raw = (os.environ.get("MQ_PROJECT_ROOT") or "").strip()
@@ -48,7 +50,8 @@ def _resolve_project_root() -> Path:
         return Path(raw).expanduser().resolve()
     if (_PACKAGE_ROOT / "pyproject.toml").is_file():
         return _PACKAGE_ROOT
-    return Path.cwd()
+    cwd = Path.cwd()
+    return cwd if (cwd / "pyproject.toml").is_file() else _PACKAGE_ROOT
 
 
 PROJECT_ROOT = _resolve_project_root()
@@ -100,8 +103,8 @@ class ModelSettings:
 
 @dataclass(frozen=True)
 class Settings:
-    # 业务线：marketing（营销策略质检）；业务差异由 profile 预设给出
-    profile: str = DEFAULT_PROFILE
+    # 单业务线：marketing（营销策略质检）；业务差异由 MARKETING_PROFILE 预设给出
+    profile: str = PROFILE_NAME
     input_suffix: str = PLATFORM_SETTING_DEFAULTS["input_suffix"]      # 空 = 回落 file_main_suffix
     output_suffix: str = PLATFORM_SETTING_DEFAULTS["output_suffix"]     # 空 = 回落 file_main_suffix
 
@@ -155,7 +158,7 @@ class Settings:
     # ---- 路径与文件名工厂 ----
     def profile_obj(self):
         """当前业务线的静态描述（不含 IO，由 config 层下发给任务侧）。"""
-        return get_profile(self.profile)
+        return MARKETING_PROFILE
 
     def effective_suffix(self, kind: str) -> str:
         """输入 / 输出实际后缀；未单独配置时回落到 MQ_FILE_MAIN_SUFFIX。"""
@@ -181,7 +184,7 @@ class Settings:
         return f"{stem}_SKIP.{self.effective_suffix('output')}"
 
     def error_bak_filename(self, trigger_time: datetime) -> str:
-        """重分析轮转用的临时明细名（收尾即 rename 成 ERROR 名）。"""
+        """历史轮转明细名（仅保留期清理识别；现行重分析用双 .part 同提交）。"""
         stem = f"{self.output_prefix_csv}{self.inner_time_str(trigger_time)}"
         return f"{stem}_ERROR_BAK.{self.effective_suffix('output')}"
 
@@ -207,15 +210,19 @@ class Settings:
         return f"{self.remote_output_dir.rstrip('/')}/{self.output_filename(trigger_time)}"
 
     def lock_path(self) -> Path:
-        """本业务线批次的跨进程互斥锁文件（位于已忽略的 output/ 下）。"""
-        return self.local_output_dir / f".batch.{self.profile}.lock"
+        """批次的跨进程互斥锁文件（位于已忽略的 output/ 下；单线固定名）。"""
+        return self.local_output_dir / ".batch.lock"
 
     def ensure_directories(self) -> None:
         self.local_input_dir.mkdir(parents=True, exist_ok=True)
         self.local_output_dir.mkdir(parents=True, exist_ok=True)
 
     def transport_config(self, trigger_time: datetime) -> dict:
-        """流水线任务的唯一运行时配置来源：仅含任务侧实际读取的键。"""
+        """流水线任务的唯一运行时配置来源：仅含任务侧实际读取的静态键。
+
+        ``RETRY_TIMES`` 不在此投影：生效轮询次数由批次预算派生，统一在
+        ``runtime/batch.py::task_pipeline`` 注入，避免名义值与生效值双口径。
+        """
         profile = self.profile_obj()
         return {
             "trigger_time": trigger_time,
@@ -227,7 +234,6 @@ class Settings:
             "RETRY_ROUNDS": self.retry_rounds,
             "RETRY_INTERVAL_SECONDS": self.retry_interval_seconds,
             "INTERVAL_SECONDS": self.interval_seconds,
-            "RETRY_TIMES": self.retry_times,
             "UPLOAD_RETRY_TIMES": self.upload_retry_times,
             "UPLOAD_INTERVAL_SECONDS": self.upload_interval_seconds,
             "INPUT_COLUMN_COUNT": profile.input_column_count,
@@ -272,7 +278,6 @@ class Settings:
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None,
-                 profile: Optional[str] = None,
                  project_root: Optional[Path] = None) -> "Settings":
         """构造单条业务线的配置实例。
 
@@ -281,17 +286,10 @@ class Settings:
         会拒绝 env 中的同名键。凭据等平台级配置始终来自同一份 env。
         """
         e = env if env is not None else os.environ
-        # 业务线由 resolve_profiles() 决定并显式下传，不设单数 MQ_PROFILE 回落，
-        # 避免与复数的 MQ_PROFILES 启用集合产生两套口径。
-        profile_name = (profile or "").strip() or _SETTINGS_DEFAULTS["profile"]
-        try:
-            profile_obj = get_profile(profile_name)
-        except ValueError as exc:
-            raise ConfigurationError(str(exc)) from exc
-        reject_contract_overrides(e, profiles=(profile_name,))
+        reject_contract_overrides(e)
         defaults = {**_SETTINGS_DEFAULTS, **PLATFORM_SETTING_DEFAULTS,
-                    **profile_obj.setting_defaults}
-        contract = contract_fields((profile_name,))
+                    **MARKETING_PROFILE.setting_defaults}
+        contract = contract_fields()
 
         def resolve(spec, fallback, prefix=""):
             value = defaults.get(f"{prefix}{spec.attr}", fallback) if prefix else defaults[spec.attr]
@@ -307,7 +305,7 @@ class Settings:
             spec.attr: resolve(spec, _SFTP_DEFAULTS[spec.attr], prefix="sftp_")
             for spec in _SFTP_FIELDS
         }
-        values["profile"] = profile_name
+        values["profile"] = PROFILE_NAME
 
         # 以下三项不走 _EnvSpec 声明表；契约键取合并值，两个本地目录属平台级键
         values["type_ids"] = defaults["type_ids"]
@@ -322,9 +320,8 @@ class Settings:
 
     def validate(self, strict: bool = True) -> None:
         """strict=False 用于 --cleanup-only / --check；凭据缺失时不会静默启动。"""
-        if self.profile not in PROFILE_NAMES:
-            raise ConfigurationError(
-                f"未知业务线 {self.profile!r}，可选：{', '.join(PROFILE_NAMES)}")
+        if self.profile != PROFILE_NAME:
+            raise ConfigurationError(f"未知业务线 {self.profile!r}，仅支持 {PROFILE_NAME}")
         if strict:
             required = {
                 "MQ_SFTP_HOST": self.sftp.host,
@@ -461,24 +458,18 @@ _KEY_BY_ATTR.update({f"model_{spec.attr}": spec.key for spec in _MODEL_FIELDS})
 _KEY_BY_ATTR.update(_EXTRA_ENV_KEYS)
 
 
-@lru_cache(maxsize=None)
-def contract_fields(profiles: tuple[str, ...] | None = None) -> frozenset:
+def contract_fields() -> frozenset:
     """业务线契约键集合（供 from_env、覆盖拒绝校验与文档自检复用）。
 
-    profiles=None 表示全部注册业务线（文档自检口径，当前即 marketing）；传入启用
-    集合时只合并这些线的差异补丁，与运行时口径一致。
+    单线口径：``_PROFILE_RESERVED_FIELDS`` ∪ marketing 差异补丁声明的键。
     """
-    keys = set(_PROFILE_RESERVED_FIELDS)
-    for name in (PROFILE_NAMES if profiles is None else profiles):
-        keys.update(get_profile(name).setting_defaults)
-    return frozenset(keys)
+    return frozenset(_PROFILE_RESERVED_FIELDS
+                     | set(MARKETING_PROFILE.setting_defaults))
 
 
-def reject_contract_overrides(env: Mapping[str, str],
-                             profiles=None) -> None:
-    """契约键出现在 env 中即报配置错，不静默忽略；只按启用业务线判定。"""
-    names = tuple(resolve_profiles(env)) if profiles is None else tuple(profiles)
-    contract = contract_fields(names)
+def reject_contract_overrides(env: Mapping[str, str]) -> None:
+    """契约键出现在 env 中即报配置错，不静默忽略。"""
+    contract = contract_fields()
     illegal = sorted(key for attr, key in _KEY_BY_ATTR.items()
                      if attr in contract and (env.get(key) or "").strip())
     if illegal:
@@ -508,36 +499,34 @@ _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _BOOL_VALUES = _TRUE_VALUES | _FALSE_VALUES
 
 
-def resolve_profiles(env: Optional[Mapping[str, str]] = None) -> tuple[str, ...]:
-    """解析常驻模式启用的业务线集合，当前默认 marketing。
+def resolve_profile(env: Optional[Mapping[str, str]] = None) -> str:
+    """校验历史 ``MQ_PROFILES`` 键并固定返回唯一业务线名。
 
-    ``MQ_PROFILES`` 逗号分隔，未设置或为空时返回 ``PROFILE_NAMES`` 全集；
-    未知名字直接报配置错，不静默忽略。
+    单线收敛后没有启用集合；该键仅为兼容既有 .env 保留，出现非 marketing
+    的值直接报配置错，不静默忽略。
     """
     e = env if env is not None else os.environ
     raw = (e.get("MQ_PROFILES") or "").strip()
-    if not raw:
-        return PROFILE_NAMES
-    names = tuple(dict.fromkeys(part.strip() for part in raw.split(",") if part.strip()))
-    if not names:
-        raise ConfigurationError("MQ_PROFILES 不能为空")
-    unknown = [name for name in names if name not in PROFILE_NAMES]
-    if unknown:
+    if raw and raw != PROFILE_NAME:
         raise ConfigurationError(
-            f"MQ_PROFILES 含未知业务线: {', '.join(unknown)}；可选：{', '.join(PROFILE_NAMES)}")
-    return names
+            f"MQ_PROFILES 仅支持 {PROFILE_NAME!r}，当前 {raw!r}（本项目为单业务线）")
+    return PROFILE_NAME
 
 
 def _read_env(env: Mapping[str, str], spec: _EnvSpec, default: object) -> object:
     raw = env.get(spec.key)
     if raw is None or raw == "":
         return default
-    if spec.kind == "str":
-        return raw
     if spec.kind == "int":
-        return int(raw)
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ConfigurationError(f"{spec.key} 非法整数值 {raw!r}") from exc
     if spec.kind == "float":
-        return float(raw)
+        try:
+            return float(raw)
+        except ValueError as exc:
+            raise ConfigurationError(f"{spec.key} 非法浮点值 {raw!r}") from exc
     if spec.kind == "bool":
         value = raw.strip().lower()
         if value not in _BOOL_VALUES:
@@ -545,4 +534,6 @@ def _read_env(env: Mapping[str, str], spec: _EnvSpec, default: object) -> object
                 f"{spec.key} 非法布尔值 {raw!r}，可选："
                 f"{', '.join(sorted(_BOOL_VALUES))}")
         return value in _TRUE_VALUES
-    raise ConfigurationError(f"未知的环境变量类型: {spec.kind}")
+    if spec.kind != "str":
+        raise ConfigurationError(f"未知的环境变量类型: {spec.kind}")
+    return raw

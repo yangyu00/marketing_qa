@@ -16,10 +16,12 @@ from __future__ import annotations
 import logging
 from typing import Iterator
 
+from .qa_io import INPUT_COLUMN_COUNT
+
 logger = logging.getLogger(__name__)
 
 
-def read_fixed_field_tsv(file_path, num_fields: int = 38, sep: str = "\t",
+def read_fixed_field_tsv(file_path, num_fields: int = INPUT_COLUMN_COUNT, sep: str = "\t",
                          chunksize: int = 1000) -> Iterator[list]:
     """按 chunksize 产出逻辑记录，每条记录是 num_fields 个字符串的列表。"""
     if num_fields < 1 or chunksize < 1:

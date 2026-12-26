@@ -8,6 +8,7 @@
 * 补跑：``strict=True``（锁冲突拒绝执行）、``spec`` 可裁剪步骤、
   ``status_owner=once``（独立状态分片，收尾时移除）。
 
+单线收敛：进程内只有一把调度锁、一个模型配额对象；状态分片只按执行者区分。
 """
 
 from __future__ import annotations
@@ -32,20 +33,22 @@ from .scheduler import SequentialTaskScheduler
 
 logger = logging.getLogger(__name__)
 
-_SCHEDULE_LOCKS: dict[str, asyncio.Lock] = {}
+SCHEDULE_LOCK = asyncio.Lock()
 
 
-def schedule_lock(profile: str) -> asyncio.Lock:
-    """进程内按业务线隔离的批次互斥锁。"""
-    return _SCHEDULE_LOCKS.setdefault(profile, asyncio.Lock())
-
-
-async def acquire_batch_lock(settings, *, strict: bool):
+async def acquire_batch_lock(settings, *, strict: bool,
+                             status_owner: str = batch_status.STATUS_OWNER_RESIDENT):
     """批次锁唯一入口：补跑冲突时上抛，常驻调度冲突时跳过本次唤起。"""
     fd = await asyncio.to_thread(file_lock.acquire, settings.lock_path())
     if fd is None:
         message = "另一实例持有批次锁，避免并发写同一份产物"
         if strict:
+            # 冲突发生在 execute_batch 的 try 之前，不会走收尾 remove_status；
+            # 写一次 once 分片让 ./run.sh alert 能看到拒绝原因，由孤儿分片规则回收。
+            if status_owner == batch_status.STATUS_OWNER_ONCE:
+                batch_status.record_result(settings, "failure",
+                                           f"{message}，补跑拒绝执行",
+                                           owner=status_owner)
             raise file_lock.BatchLockError(f"{message}，补跑拒绝执行")
         logger.error("[%s] %s，跳过本次调度", settings.profile, message)
         batch_status.record_result(settings, "failure", f"{message}，跳过本次调度")
@@ -77,11 +80,15 @@ async def run_scheduler(scheduler: SequentialTaskScheduler, config: dict) -> Non
 def task_pipeline(settings, trigger_time: datetime,
                   cancel_event: threading.Event | None = None,
                   fetch_deadline: datetime | None = None):
-    """构造四步流水线；按业务线取请求级配额，注入取消事件与取数截止时间。"""
+    """构造四步流水线；注入取消事件、取数截止时间与生效轮询次数。"""
     cfg = settings.transport_config(trigger_time)
+    # 生效轮询次数在此唯一注入：RETRY_TIMES 只保留生效值，名义值另命名供排障对照。
+    max_seconds = batch_budget(settings)
+    cfg["RETRY_TIMES"] = effective_fetch_retries(settings, max_seconds)
+    cfg["NOMINAL_RETRY_TIMES"] = settings.retry_times
     # 并发上限由 cfg["MODEL_CONCURRENCY"] 单源提供，与配额对象的 limit 同源，
     # 不再额外传一份 concurrency 参数，避免 transport_config 投影漏键时隐性 KeyError。
-    cfg["MODEL_CLIENT"] = make_model_api(cfg, model_quota.quota_for(settings.profile))
+    cfg["MODEL_CLIENT"] = make_model_api(cfg, model_quota.quota())
     if cancel_event is not None:
         cfg["CANCEL_EVENT"] = cancel_event
     if fetch_deadline is not None:
@@ -116,8 +123,7 @@ async def execute_batch(settings, trigger_time: datetime, *, spec: int = 0,
                         observe: bool = True,
                         cleanup_after: bool = True) -> None:
     """执行一次批次的唯一入口；异常上抛，状态与收尾在 finally 中保证。"""
-    lock = schedule_lock(settings.profile)
-    if not strict and lock.locked():
+    if not strict and SCHEDULE_LOCK.locked():
         logger.error("[%s] 上一批次尚未结束，跳过本次调度（避免批次重叠与重复回传）",
                      settings.profile)
         batch_status.record_result(settings, "failure",
@@ -125,8 +131,9 @@ async def execute_batch(settings, trigger_time: datetime, *, spec: int = 0,
                                    owner=status_owner)
         return
 
-    async with lock:
-        fd = await acquire_batch_lock(settings, strict=strict)
+    async with SCHEDULE_LOCK:
+        fd = await acquire_batch_lock(settings, strict=strict,
+                                      status_owner=status_owner)
         if fd is None:
             return
         cancel_event = threading.Event()
@@ -145,9 +152,6 @@ async def execute_batch(settings, trigger_time: datetime, *, spec: int = 0,
             scheduler = SequentialTaskScheduler()
             tasks, cfg = task_pipeline(settings, trigger_time, cancel_event,
                                        fetch_deadline)
-            # 唯一生效轮询口径：名义 RETRY_TIMES 仅作理论容量对照，这里按批次预算
-            # 截断，让 sftp_get 的日志分母与 FETCH_DEADLINE 一致；cfg 被四个任务共享。
-            cfg["RETRY_TIMES"] = effective_fetch_retries(settings, max_seconds)
             if spec:
                 tasks = [tasks[spec - 1]]
             scheduler.create_batch(tasks=tasks, trigger_time=trigger_time)

@@ -21,10 +21,15 @@ DOCKER_LOG_MAX_FILE="${DOCKER_LOG_MAX_FILE:-3}"
 RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 PULL_POLICY="${PULL_POLICY:-never}"   # 只用本地已 load 的引用，不回源 registry
 STARTUP_CHECK_SECONDS="${STARTUP_CHECK_SECONDS:-3}"
-STOP_TIMEOUT="${STOP_TIMEOUT:-180}"       # docker stop 等待应用优雅收尾的秒数
-# 下限口径：clients/sftp_client.py 固定超时合计 150s（30+30+30+60）+ 收尾窗口，
-# 同步 IO 跑在 asyncio.to_thread 里不可取消，低于该值会强杀掉批次 finally
-MIN_STOP_TIMEOUT=180
+STOP_TIMEOUT="${STOP_TIMEOUT:-180}"       # docker stop 等待应用优雅收尾的秒数（留余量）
+# 下限口径由源码派生：SFTP 固定超时合计 + 平台默认取消收尾窗口，不在此写死秒数。
+# 同步 IO 跑在 asyncio.to_thread 里不可取消，低于该值会强杀掉批次 finally。
+MIN_STOP_TIMEOUT="$(PYTHONPATH="$PROJECT_ROOT" python3 -c '
+from marketing_qa.clients.sftp_client import SFTP_TIMEOUT_TOTAL
+from marketing_qa.config.defaults import PLATFORM_SETTING_DEFAULTS
+print(SFTP_TIMEOUT_TOTAL + PLATFORM_SETTING_DEFAULTS["cancel_grace_seconds"])
+' 2>/dev/null || echo 155)"
+if ! [[ "$MIN_STOP_TIMEOUT" =~ ^[0-9]+$ ]]; then MIN_STOP_TIMEOUT=155; fi
 # 源码版本回落链：显式 SOURCE_REVISION > git > REVISION 文件 > unknown
 # codeload/自包含归档不含 .git，REVISION 由发布流程写入，避免归档头出现 commit=unknown
 if [[ -z "${SOURCE_REVISION:-}" ]]; then
@@ -44,7 +49,7 @@ if ! [[ "$STOP_TIMEOUT" =~ ^[0-9]+$ ]]; then
     exit 2
 fi
 if (( STOP_TIMEOUT < MIN_STOP_TIMEOUT )); then
-    echo "警告: STOP_TIMEOUT=${STOP_TIMEOUT}s < ${MIN_STOP_TIMEOUT}s（SFTP 固定超时合计 150s + 收尾窗口），" \
+    echo "警告: STOP_TIMEOUT=${STOP_TIMEOUT}s < 派生下限 ${MIN_STOP_TIMEOUT}s（SFTP 超时合计 + 取消收尾窗口），" \
          "docker stop 可能强杀掉批次 finally" >&2
 fi
 if [[ -n "${DETACH:-}" ]]; then DETACH_EXPLICIT=1; else DETACH_EXPLICIT=0; fi
@@ -127,9 +132,9 @@ usage() {
 用法: ./run.sh [--seccomp unconfined|0|<profile.json>] [模式] [参数...]
 
 模式（详见 how_to_run.txt 第 3/4/7 节；增删模式须同步改本 usage()）:
-  schedule/all        默认：后台启动常驻调度，运行 marketing 业务线（MQ_PROFILES 默认 marketing）
-  once YYYY-MM-DD     立即跑一次流水线（独立容器；必带 --profile marketing；可加 --spec 1|2|3|4）
-  check               python3 -m marketing_qa --check 离线自检（独立容器，可透传 --profile）
+  schedule/all        默认：后台启动常驻调度，运行固定单业务线 marketing
+  once YYYY-MM-DD     立即跑一次流水线（独立容器；可加 --spec 1|2|3|4）
+  check               python3 -m marketing_qa --check 离线自检（独立容器）
   cli <参数...>        透传参数给 python3 -m marketing_qa（独立容器）
   exec <命令...>       透传任意命令覆盖 CMD（独立容器；scratch 归档镜像用它替代 shell）
   cleanup             python3 -m marketing_qa --cleanup-only 保留期清理（独立容器）
@@ -156,7 +161,7 @@ usage() {
   TZ=Asia/Shanghai              注入 -e TZ（调度与文件名日期按本地时间）
   STARTUP_CHECK_SECONDS=3       后台启动后的秒退检测等待秒数，0 = 关闭
   STOP_TIMEOUT=180              stop 时 docker stop 等待优雅收尾的秒数
-                                （应 >= 180 = SFTP 固定超时 150s + 收尾窗口）
+                                （应 >= 派生下限 155 = SFTP 超时 150s + 收尾窗口 5s）
   MQ_RUN_LOG=...                日志归档路径，默认 <项目根>/output/run.log（挂载卷内）
                                 （增量游标 <MQ_RUN_LOG>.since 同目录，自动维护）
   RUN_LOG_MAX_BYTES=20971520    归档日志上限，超过后只保留最近一半
@@ -184,8 +189,8 @@ less output/run.log；排查完 ./run.sh stop，下次 ./run.sh 会归档旧日�
   ./run.sh                                  # 默认 schedule，后台常驻
   IMAGE=<ID> ./run.sh check          # 用 IMAGE ID 直跑，绕开 tag 解析歧义
   DETACH=0 ./run.sh schedule                # 前台复现启动错误
-  ./run.sh once 2026-12-24 --profile marketing --spec 2
-  ./run.sh check --profile marketing
+  ./run.sh once 2026-12-24 --spec 2
+  ./run.sh check
   ./run.sh exec python3 -c 'import os;print(os.getuid(),os.getgid())'
   ./run.sh test
   ./run.sh logs
@@ -209,7 +214,7 @@ case "$MODE" in
         fi
         CMD=(python3 -m marketing_qa --once "$1"); shift
         if [[ $# -gt 0 ]]; then CMD+=("$@"); fi
-        # --profile / --spec 的组合校验由 CLI argparse 统一负责，此处不再重复一份口径
+        # --spec 的取值校验由 CLI argparse 统一负责，此处不再重复一份口径
         ;;
     check)      CMD=(python3 -m marketing_qa --check "$@") ;;
     cli)        CMD=(python3 -m marketing_qa "$@") ;;

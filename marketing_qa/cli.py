@@ -1,13 +1,13 @@
 """统一 CLI：配置加载 → 校验 → 调度 / 单次执行 / 清理 / 自检。
 
-启动顺序固定为 configure_logging → apply_env_file → resolve_profiles →
-逐业务线 Settings.from_env(profile=...) → validate；配置实例由 run() 显式下传，
-无进程内全局单例。当前仅 marketing 一条业务线，由 ``_supervise_profile`` 监督，
-不预留多业务线扩展能力。调度固定为每日一次。
+启动顺序固定为 configure_logging → apply_env_file → resolve_profile →
+Settings.from_env() → validate；配置实例由 run() 显式下传，无进程内全局单例。
+单线收敛：只运行 marketing 一条业务线，由 ``_supervise_profile`` 监督，
+没有启用集合、逐线 gather 或 ``--profile`` 开关。调度固定为每日一次。
 
 退出码：0 成功；2 配置/连接错误（沿 BatchFailedError.cause / __cause__ 链识别
 被包装的根因）；3 运行/启动失败（带完整异常日志）。常驻模式的批次异常被监督
-循环捕获后不退出进程，结果由 runtime/status.py 写入 .batch.<线>.status。
+循环捕获后不退出进程，结果由 runtime/status.py 写入 .batch.status。
 """
 
 from __future__ import annotations
@@ -23,13 +23,18 @@ from pathlib import Path
 
 from .clients.sftp_client import SftpConnectionError
 from .config.env import apply_env_file
-from .config.settings import ConfigurationError, Settings, resolve_profiles
+from .config.settings import ConfigurationError, Settings, resolve_profile
 from .runtime import batch, model_quota
 from .runtime import status as batch_status
-from .runtime.budget import (batch_budget, compute_batch_budget, compute_upload_reserve,
-                            effective_fetch_retries, fetch_budget)
+from .runtime.budget import (
+    batch_budget,
+    compute_batch_budget,
+    compute_upload_reserve,
+    effective_fetch_retries,
+    fetch_budget,
+)
 from .runtime.logging_conf import configure_logging
-from .runtime.retention import TMP_MAX_AGE_SECONDS, cleanup, cleanup_many
+from .runtime.retention import TMP_MAX_AGE_SECONDS, cleanup
 from .runtime.scheduler import schedule_at
 
 logger = logging.getLogger(__name__)
@@ -40,7 +45,7 @@ SUPERVISOR_RESET_SECONDS = 3600
 # 启动补跑最多回看 3 个调度周期（按 schedule_cycle_seconds 派生，不写死天数）
 CATCH_UP_MAX_CYCLES = 3
 
-_CATCH_UP_ATTEMPTED: set[str] = set()
+_CATCH_UP_ATTEMPTED = False
 
 
 def parse_args(argv: list | None = None) -> argparse.Namespace:
@@ -56,8 +61,6 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--cleanup-only", action="store_true", help="只做一次保留期清理")
     parser.add_argument("--check", action="store_true", help="只校验配置与路径，不连任何外部服务")
-    parser.add_argument("--profile", default=None,
-                        help="仅用于 --check / --once 定位单条业务线；常驻模式固定运行 marketing")
     parser.add_argument("--log-level", default="INFO", help="日志级别，默认 INFO")
     parser.add_argument("--env-file", default=None, metavar="PATH", help="指定 .env 路径")
     parser.add_argument("--no-env-file", action="store_true", help="完全忽略 .env，只使用进程环境变量")
@@ -70,10 +73,6 @@ def parse_args(argv: list | None = None) -> argparse.Namespace:
         parser.error("--spec 只能是 0（全部）或 1~4")
     if args.spec and not args.once:
         parser.error("--spec 仅在 --once 下有效")
-    if args.once and not args.profile:
-        parser.error("--once 必须用 --profile 指定要补跑的业务线")
-    if args.profile and not (args.once or args.check):
-        parser.error("--profile 仅用于 --check / --once 定位单条业务线；常驻模式固定运行 marketing")
     return args
 
 
@@ -108,18 +107,16 @@ def _recent_due(settings: Settings, now: datetime) -> datetime:
     return due - timedelta(days=1) if now < due else due
 
 
-async def _catch_up_if_missed(settings: Settings, now: datetime | None = None,
-                              attempted: set[str] | None = None) -> None:
+async def _catch_up_if_missed(settings: Settings,
+                              now: datetime | None = None) -> None:
     """启动补跑：最近一次窗口已过触发时刻且产物缺失时，立即补跑一次。
 
-    每日调度专用；不引入 last_run 状态机，仅用进程内 guard 保证每条业务线
-    最多补一次。批次失败但主产物已落正式名（如回传阶段失败）不在这里重做，
+    每日调度专用；不引入 last_run 状态机，仅用进程内标志保证每进程最多补一次。
+    批次失败但主产物已落正式名（如回传阶段失败）不在这里重做，
     由告警脚本暴露，再用 ``--once --spec 4`` 定点重传。
     """
-    if not settings.catch_up_on_start:
-        return
-    guard = _CATCH_UP_ATTEMPTED if attempted is None else attempted
-    if settings.profile in guard:
+    global _CATCH_UP_ATTEMPTED
+    if not settings.catch_up_on_start or _CATCH_UP_ATTEMPTED:
         return
     now = now or datetime.now()
     due = _recent_due(settings, now)
@@ -133,12 +130,12 @@ async def _catch_up_if_missed(settings: Settings, now: datetime | None = None,
     logger.warning(
         "[%s] 最近窗口触发时刻 %s 已过且产物 %s 缺失，启动时立即补跑一次",
         settings.profile, trigger.strftime("%Y-%m-%d %H:%M:%S"), expected.name)
-    guard.add(settings.profile)
+    _CATCH_UP_ATTEMPTED = True
     await _run_batch_cycle(settings, trigger_time=trigger)
 
 
 async def run_scheduled(settings: Settings) -> None:
-    await _catch_up_if_missed(settings, attempted=_CATCH_UP_ATTEMPTED)
+    await _catch_up_if_missed(settings)
 
     async def _cycle():
         await _run_batch_cycle(settings)
@@ -154,13 +151,13 @@ async def run_scheduled(settings: Settings) -> None:
 
 
 async def _supervise_profile(settings: Settings) -> None:
-    """单条业务线的监督循环：异常只重启本线，不影响其它业务线。"""
+    """单业务线的监督循环：异常只重启调度链路，不影响常驻进程存活。"""
     backoff = SUPERVISOR_BACKOFF_SECONDS
     last_failure = time.monotonic()
     while True:
         try:
             await run_scheduled(settings)
-            logger.warning("[%s] 常驻调度正常返回，退出该业务线监督循环", settings.profile)
+            logger.warning("[%s] 常驻调度正常返回，退出监督循环", settings.profile)
             return
         except asyncio.CancelledError:
             raise
@@ -170,96 +167,70 @@ async def _supervise_profile(settings: Settings) -> None:
                 backoff = SUPERVISOR_BACKOFF_SECONDS
             last_failure = now
             logger.exception(
-                "[%s] 常驻调度异常，%ss 后仅重启本业务线（不自动补跑失败批次，"
+                "[%s] 常驻调度异常，%ss 后重启调度链路（不自动补跑失败批次，"
                 "需补跑请执行 --once）: %s", settings.profile, backoff, exc)
             await asyncio.sleep(backoff)
             backoff = min(max(backoff * 2, SUPERVISOR_BACKOFF_SECONDS),
                           SUPERVISOR_MAX_BACKOFF_SECONDS)
 
 
-async def run_all_scheduled(settings_map: dict[str, Settings]) -> None:
-    logger.info("常驻调度启动，运行 %d 条业务线：%s",
-                len(settings_map), ", ".join(settings_map))
-    for settings in settings_map.values():
-        batch_status.record_idle(settings)
-    for settings in settings_map.values():
-        logger.info("[%s] 每日 %02d:%02d:%02d 唤起，+ %ds 触发",
-                    settings.profile, settings.update_hour, settings.update_minute,
-                    settings.update_second, settings.delay_second)
-    await asyncio.gather(*(_supervise_profile(s) for s in settings_map.values()))
-
-
-async def run(settings_map: dict[str, Settings], args: argparse.Namespace) -> None:
-    model_quota.set_quotas({
-        name: model_quota.build(
-            settings.local_output_dir, settings.model_concurrency, name=name,
-            acquire_timeout=settings.model.timeout_seconds
-            * max(1, settings.model.max_retries))
-        for name, settings in settings_map.items()
-    })
+async def run(settings: Settings, args: argparse.Namespace) -> None:
+    model_quota.set_quota(model_quota.build(
+        settings.local_output_dir, settings.model_concurrency,
+        acquire_timeout=settings.model.timeout_seconds
+        * max(1, settings.model.max_retries)))
     if args.check:
         from .config.settings import PROJECT_ROOT
-        if not ((PROJECT_ROOT / "pyproject.toml").is_file()
-                or (PROJECT_ROOT / "marketing_qa" / "__init__.py").is_file()):
+        # 强校验项目布局：安装到 site-packages 或从陌生 cwd 启动时，不能靠
+        # 「目录下有个包就算数」的弱判断静默把 .env / output 漂移到别处。
+        layout = ("pyproject.toml", "run.sh", ".env.example")
+        missing = [name for name in layout if not (PROJECT_ROOT / name).is_file()]
+        if not (PROJECT_ROOT / "marketing_qa" / "__init__.py").is_file():
+            missing.append("marketing_qa/__init__.py")
+        if missing:
             raise ConfigurationError(
-                f"项目根 {PROJECT_ROOT} 下未找到 pyproject.toml 或 marketing_qa/ 包，"
+                f"项目根 {PROJECT_ROOT} 布局不完整（缺少 {', '.join(missing)}），"
                 "请显式设置 MQ_PROJECT_ROOT 指向项目根")
-        logger.info("项目根自检通过：%s", PROJECT_ROOT)
-        targets = [settings_map[args.profile]] if args.profile else list(settings_map.values())
+        logger.info("项目根自检通过：%s（%s 齐全）", PROJECT_ROOT, ", ".join(layout))
         now = datetime.now()
-        for settings in targets:
-            logger.info(
-                "配置自检通过：业务线 %s（%s），调度 %02d:%02d:%02d+%ds，批次 %d，"
-                "输入 %s，输出 %s，示例 %s → %s",
-                settings.profile, settings.profile_obj().description,
-                settings.update_hour, settings.update_minute, settings.update_second,
-                settings.delay_second, settings.batch_size,
-                settings.local_input_dir, settings.local_output_dir,
-                settings.input_filename(now), settings.output_filename(now),
-            )
-            logger.info(
-                "[%s] 生效预算：批次上限 %.2fh（理论 %.2fh，受调度周期截断），"
-                "取数窗口 %.2fh / 生效轮询 %d 次（名义 %d 次），回传预留 %.0fs；"
-                ".part 活跃保护 %ss",
-                settings.profile,
-                batch_budget(settings) / 3600,
-                compute_batch_budget(settings) / 3600,
-                fetch_budget(settings) / 3600,
-                effective_fetch_retries(settings, batch_budget(settings)),
-                settings.retry_times,
-                compute_upload_reserve(settings),
-                TMP_MAX_AGE_SECONDS,
-            )
+        logger.info(
+            "配置自检通过：业务线 %s（%s），调度 %02d:%02d:%02d+%ds，批次 %d，"
+            "输入 %s，输出 %s，示例 %s → %s",
+            settings.profile, settings.profile_obj().description,
+            settings.update_hour, settings.update_minute, settings.update_second,
+            settings.delay_second, settings.batch_size,
+            settings.local_input_dir, settings.local_output_dir,
+            settings.input_filename(now), settings.output_filename(now),
+        )
+        logger.info(
+            "[%s] 生效预算：批次上限 %.2fh（理论 %.2fh，受调度周期截断），"
+            "取数窗口 %.2fh / 生效轮询 %d 次（名义 %d 次），回传预留 %.0fs；"
+            ".part 活跃保护 %ss",
+            settings.profile,
+            batch_budget(settings) / 3600,
+            compute_batch_budget(settings) / 3600,
+            fetch_budget(settings) / 3600,
+            effective_fetch_retries(settings, batch_budget(settings)),
+            settings.retry_times,
+            compute_upload_reserve(settings),
+            TMP_MAX_AGE_SECONDS,
+        )
         return
 
-    for settings in settings_map.values():
-        settings.ensure_directories()
-
-    cleanup_targets = (
-        [settings_map[args.profile]]
-        if args.once and args.profile in settings_map
-        else list(settings_map.values())
-    )
-    if len(cleanup_targets) == 1:
-        await asyncio.to_thread(cleanup, cleanup_targets[0])
-    else:
-        await asyncio.to_thread(cleanup_many, cleanup_targets)
+    settings.ensure_directories()
+    await asyncio.to_thread(cleanup, settings)
 
     if args.cleanup_only:
         return
 
     if args.once:
-        if args.profile and args.profile not in settings_map:
-            raise ConfigurationError(
-                f"业务线 {args.profile!r} 未启用（MQ_PROFILES 当前为 {', '.join(settings_map)}）")
-        settings = settings_map[args.profile]
         trigger_time = parse_trigger_date(args.once)
         logger.info("单次执行：业务线 %s, date=%s, spec=%s",
                     settings.profile, trigger_time.date(), args.spec or "全部")
         await run_pipeline(settings, trigger_time, args.spec)
         return
 
-    await run_all_scheduled(settings_map)
+    await _supervise_profile(settings)
 
 
 def _classify_failure(exc: BaseException):
@@ -278,10 +249,9 @@ def _classify_failure(exc: BaseException):
 async def _run_with_graceful_shutdown(main_coro) -> None:
     """SIGTERM / SIGINT 触发主任务取消，让批次 finally 走完收尾后再退出。
 
-    容器 ``docker stop`` 先发 SIGTERM：取消会沿 ``run_all_scheduled`` →
-    ``_supervise_profile`` → ``execute_batch`` 传播，后者 set 取消事件、停心跳、
-    跑保留期清理、释放 fcntl 锁，并给残留同步 IO 留 ``cancel_grace_seconds``。
-    重复信号只生效一次，避免二次取消打断 finally。
+    容器 ``docker stop`` 先发 SIGTERM：取消会沿 ``_supervise_profile`` →
+    ``execute_batch`` 传播，后者 set 取消事件、停心跳、跑保留期清理、释放 fcntl 锁，
+    并给残留同步 IO 留 ``cancel_grace_seconds``。重复信号只生效一次，避免二次取消打断 finally。
     """
     loop = asyncio.get_running_loop()
     task = asyncio.ensure_future(main_coro)
@@ -328,19 +298,15 @@ def main(argv: list | None = None) -> int:
         return 2
 
     try:
-        names = resolve_profiles()
-        settings_map = {name: Settings.from_env(profile=name) for name in names}
-        for settings in settings_map.values():
-            settings.validate(strict=not (args.cleanup_only or args.check))
-        if args.profile and args.profile not in settings_map:
-            raise ConfigurationError(
-                f"业务线 {args.profile!r} 未启用（MQ_PROFILES 当前为 {', '.join(names)}）")
+        resolve_profile()
+        settings = Settings.from_env()
+        settings.validate(strict=not (args.cleanup_only or args.check))
     except (ConfigurationError, ValueError) as exc:
         print(f"配置错误: {exc}", file=sys.stderr)
         return 2
 
     try:
-        asyncio.run(_run_with_graceful_shutdown(run(settings_map, args)))
+        asyncio.run(_run_with_graceful_shutdown(run(settings, args)))
     except (ConfigurationError, SftpConnectionError) as exc:
         print(f"配置/连接错误: {exc}", file=sys.stderr)
         return 2

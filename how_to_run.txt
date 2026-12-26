@@ -11,7 +11,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   无 HTTP server、无监听端口、无 HTTP 路由、无聚合型健康端点；
   容器健康检查由镜像 config 的 HEALTHCHECK 承担，探 PID 1 存活与状态心跳。
   「主要路由」在本项目等价于 CLI 路径与文件流水线：
-    python3 -m marketing_qa --check / --once DATE --profile marketing [--spec 1|2|3|4]
+    python3 -m marketing_qa --check / --once DATE [--spec 1|2|3|4]
     python3 -m marketing_qa --cleanup-only
     python3 scripts/alert_status.py / ./run.sh alert
     python3 -m unittest discover -s tests -v
@@ -42,13 +42,13 @@ marketing_qa 容器运行说明（run.sh 使用手册）
 
 2. 准备配置
 -----------
-  * 本交付包按要求自带 .env 实配（8 个生效键）；
+  * 本交付包按要求自带 .env 实配（7 个生效键）；
     .env 不进镜像（.dockerignore 排除），运行时随项目根挂卷提供。
     部署模板 .env.example 只给占位键，.env.full.example 是全量键口径清单。
     必填 6 项凭据（缺失时配置校验返回退出码 2）：
       MQ_SFTP_HOST / MQ_SFTP_USER / MQ_SFTP_PASSWORD
       MQ_MODEL_BASE_URL / MQ_MODEL_NAME / MQ_MODEL_KEY
-    业务线启用集合 MQ_PROFILES（默认 marketing），MQ_SFTP_PORT 默认 22；
+    单业务线固定 marketing（历史 MQ_PROFILES 键只接受同名值），MQ_SFTP_PORT 默认 22；
     其余平台级键见 .env.full.example 参考清单。
     凭据由应用 config/env.py 在启动时读取，进程环境变量优先于 .env；
     自定义 .env 路径用 MARKETING_QA_ENV_FILE 指定，run.sh 会注入 -e，
@@ -79,8 +79,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   模式（清单唯一事实源为 run.sh 的 MODES 数组，
   由 tests/test_doc_consistency.py 守卫 case 分支与本文同步）：
     schedule/all    默认：后台启动常驻调度，运行 marketing 业务线
-    once YYYY-MM-DD 立即跑一次流水线，必带 --profile marketing，可加 --spec 1|2|3|4
-    check           python3 -m marketing_qa --check 离线自检，可透传 --profile
+    once YYYY-MM-DD 立即跑一次流水线，可加 --spec 1|2|3|4
+    check           python3 -m marketing_qa --check 离线自检
     cli <参数...>    透传参数给 python3 -m marketing_qa
     exec <命令...>   透传任意命令覆盖 CMD
     cleanup         python3 -m marketing_qa --cleanup-only 保留期清理
@@ -102,8 +102,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     ./run.sh
     DETACH=0 ./run.sh schedule
     IMAGE=<镜像ID> ./run.sh check   # 用 ID 直跑，绕开 tag 解析歧义
-    ./run.sh once 2026-12-24 --profile marketing --spec 2
-    ./run.sh check --profile marketing
+    ./run.sh once 2026-12-24 --spec 2
+    ./run.sh check
     ./run.sh exec python3 -c 'import os;print(os.getuid(),os.getgid())'
     ./run.sh test
     ./run.sh logs
@@ -117,7 +117,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   * prepare_name：同名常驻容器 running 时拒绝启动（提示用 ./run.sh logs 或 stop）；
     exited 时先 archive_logs 再清理，然后继续启动。
   * stop/rm 对 running 容器先执行 docker stop -t STOP_TIMEOUT（默认 180s）发 SIGTERM，
-    该值应 >= 180s：clients/sftp_client.py 固定超时合计 150s（30+30+30+60），
+    该值应 >= MIN_STOP_TIMEOUT（当前 155s = SFTP 超时合计 150s + 取消收尾窗口
+    5s），下限由 run.sh 从 sftp_client 常量与平台默认派生；默认 180s 留余量。
     paramiko 同步 IO 跑在 asyncio.to_thread 里不可取消，低于该值会强杀掉批次
     finally；run.sh 对小于下限的值给出警告但不阻断。
     应用侧 cli._run_with_graceful_shutdown 把取消传播到批次：置取消事件、停心跳、
@@ -136,9 +137,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     排查完 ./run.sh stop，下次 ./run.sh 会归档旧日志再重建。
   * 长驻模式带 --restart <RESTART_POLICY>（默认 unless-stopped）与
     --log-opt max-size/max-file 轮转（DOCKER_LOG_LIMIT=0 可关闭）。
-  * 应用侧保留期清理与容器日志轮转相互独立：启动前 / --cleanup-only 由
-    cleanup_many 一次扫描覆盖主产物与 _ERROR/_SKIP/_ERROR_BAK 明细；
-    常驻每批次收尾由 cleanup 按业务线隔离回收残留。
+  * 应用侧保留期清理与容器日志轮转相互独立：启动前 / --cleanup-only / 常驻每批次收尾均由 cleanup 单套命名契约
+    一次扫描覆盖主产物与 _ERROR/_SKIP/_ERROR_BAK 明细。
 
 
 5. 端口与时间口径
@@ -155,16 +155,17 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   * 常驻容器内 PID 1 为 python3 -m marketing_qa，运行 marketing 单条业务线，
     由监督循环隔离异常；HEALTHCHECK 另起短命进程探 PID 1 与状态心跳。
   * HEALTHCHECK 指令为 --interval=60s --timeout=20s --start-period=10s --retries=3，
-    执行 python3 -m marketing_qa.runtime.healthcheck：先核 PID 1 命令行，再按各线
-    heartbeat_at 与 stale_seconds 判定，连续失败阈值由
+    执行 python3 -m marketing_qa.runtime.healthcheck：先核 PID 1 命令行，再要求状态目录
+    存在（脱卷 / 挂卷未挂载直接判 unhealthy），最后按状态分片 heartbeat_at 与
+    stale_seconds 判定；连续失败阈值由
     MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD 控制（默认 0 关闭，避免一条线失败
     触发整容器重启）。一次性 / 交互模式（once/check/cli/exec/cleanup/alert/test/shell）
     PID 1 不是 marketing_qa，run.sh 对这些容器加 --no-healthcheck 关闭镜像级检查，
     避免长任务被误判 unhealthy。
-  * 状态文件 output/.batch.<线>.status 记录 phase / heartbeat_at / last_result /
+  * 状态文件 output/.batch.status 记录 phase / heartbeat_at / last_result /
     last_error / consecutive_failures；常驻批次失败不退出进程，编排层按此告警。
   * --once 补跑与常驻共用 runtime/batch.py，同样有批次超时、取消事件、取数截止时间、
-    心跳、会话关闭与收尾清理；状态写独立分片 output/.batch.<线>.once.status
+    心跳、会话关闭与收尾清理；状态写独立分片 output/.batch.once.status
     （含 owner 字段），HEALTHCHECK 与 ./run.sh alert 在补跑期间可见进展与失败，
     补跑收尾删除该分片，不覆盖常驻状态、不留陈旧告警。
   * HEALTHCHECK 默认不传 root，直接复用 runtime/status.py::configured_status_dirs()：
@@ -178,7 +179,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   * 自检与排障命令：
       ./run.sh check                     # 配置摘要（不创建目录、不连外部服务）
       ./run.sh test                      # 全离线 unittest 套件
-      ./run.sh once 2026-12-24 --profile marketing --spec 2   # 只跑生成阶段
+      ./run.sh once 2026-12-24 --spec 2   # 只跑生成阶段
       ./run.sh exec python3 -m marketing_qa.runtime.healthcheck
       ./run.sh alert                     # 按状态文件输出告警（编排层周期调用）
       python3 scripts/alert_status.py
@@ -187,10 +188,11 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   验收成功信号：`./run.sh test` / `python3 -m unittest discover -s tests -v`
   以退出码 0 结束；`./run.sh check` 打印「配置自检通过」与「生效预算」
   （批次上限 / 理论预算 / 取数窗口 / 回传预留 / .part 保护期）且退出码 0；
-  `./run.sh exec python3 -m marketing_qa.runtime.healthcheck` 打印
-  `healthcheck: healthy - ...` 且退出码 0；
+  常驻启动后（状态目录由应用启动时创建）`./run.sh exec python3 -m
+  marketing_qa.runtime.healthcheck` 打印 `healthcheck: healthy - ...` 且退出码 0；
   `./run.sh alert` 在状态正常时打印 `ok: 各业务线状态正常` 且退出码 0。
-  `./run.sh check` 还会先打印「项目根自检通过」。
+  `./run.sh check` 还会先做项目布局强校验并打印「项目根自检通过」；
+  安装在 site-packages 或从陌生 cwd 启动时布局不全直接退出码 2，提示设置 MQ_PROJECT_ROOT。
   静态检查需先装开发依赖组：pip install -e '.[dev]'，再 python -m ruff check .；
   ruff 不在 requirements.txt（运行时依赖唯一事实源）里，CI 工作流已包含这两步。
 
@@ -205,7 +207,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   CONTAINER_NAME=marketing_qa           WORKING_DIR=/app
   DETACH=1                             SECCOMP_OPT=unconfined
   TZ=Asia/Shanghai                     STARTUP_CHECK_SECONDS=3
-  STOP_TIMEOUT=180                     stop 时等待应用优雅收尾的秒数（>= 180s，见第 4 节）
+  STOP_TIMEOUT=180                     stop 时等待应用优雅收尾的秒数（>= 派生下限 155s，见第 4 节）
   PULL_POLICY=never                    RESTART_POLICY=unless-stopped
   MQ_RUN_LOG=<项目根>/output/run.log  RUN_LOG_MAX_BYTES=20971520
                                增量游标 <MQ_RUN_LOG>.since 自动维护，无需手工配置
@@ -217,7 +219,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
 
   退出码：0 成功；2 配置/连接错误（含 .env 读取失败、契约键覆盖、认证失败）；
           3 运行失败（带 traceback）。常驻模式的批次异常由监督循环吞掉，
-          退出码 3 不适用于这条链路，结果读 .batch.<线>.status。
+          退出码 3 不适用于这条链路，结果读 .batch.status。
           alert 模式用脚本自身口径：0 状态正常；1 存在告警；2 参数/路径错误。
 
 
@@ -226,20 +228,22 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   * 启动即退出码 2：先看日志里的「配置错误」，多半是 6 项凭据缺失、
     契约键写进了 .env、或数值越界；用 ./run.sh check 复核摘要。
   * 取数长时间轮询：`F09243{YYYYMMDD}000000.AVL` 由上游放到远端目录，
-    sftp_get 按 600s 间隔最多 32 次（由 5.33h 取数窗口派生，
-    MQ_RETRY_TIMES=120 仅作理论容量对照，./run.sh check 会打印生效轮询数）；
+    sftp_get 最多 25 次生效轮询（5.33h 取数窗口 ÷ 单次 750s = 600s 间隔
+    + 150s 固定 SFTP 超时），MQ_RETRY_TIMES=120 仅作理论容量对照，
+    ./run.sh check 会打印生效轮询数；
     耗尽抛 SftpFetchError，
-    常驻只重启本线，--once 以退出码 3 结束。
+    常驻由监督循环重启调度链路，--once 以退出码 3 结束。
   * 质检结果大量为空：模型降级或解析失败的行完整写入 ERROR 明细，由
     retry_on_error 有限轮重分析；重分析收尾时占比仍超过 MQ_MAX_EMPTY_QA_RATIO 才
     判批次失败、不回传，避免把空结果交给下游。主产物与 ERROR 明细都会保留，
-    可用 ./run.sh once <日期> --profile marketing --spec 3 继续重分析，
+    可用 ./run.sh once <日期> --spec 3 继续重分析，
     不必全量重调模型；确认结果无误后用 --spec 4 定点回传。
   * 回传中断：认证/信道类故障快速失败（退出码 2），连接暂不可用与传输中断
     按 MQ_UPLOAD_RETRY_TIMES 重试；put 失败会先清理远端 .part，清理失败时残留由远端侧保留策略处理。
   * 产物没落正式名：检查 output/ 下是否有 .part 残留（1 小时内受保护），
-    以及 .batch.marketing.lock 是否被另一实例持有（补跑会拒绝执行）。
-  * 补跑期间看进展：output/.batch.marketing.once.status（补跑结束即移除）；
+    以及 .batch.lock 是否被另一实例持有（补跑会拒绝执行）。
+  * 补跑期间看进展：output/.batch.once.status（补跑结束即移除）；
+    锁冲突拒绝补跑也会写该分片并留下拒绝原因供 ./run.sh alert 读取；
     若被 OOM / docker kill 强杀，残留分片由 HEALTHCHECK 与 ./run.sh alert
     在枚举状态分片时按孤儿规则自动回收，不会长期误报 unhealthy；
     回传 .part 名带 PID + 序号，put 中断 / 取消 / rename 失败都会在 finally 清理。
@@ -247,5 +251,5 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     ./run.sh alert 枚举状态分片时会自动回收超过 2 个陈旧周期的孤儿分片，
     不会把常驻容器误判为 unhealthy；
   * 批次失败 / 疑似漏跑：`./run.sh alert` 会打印连续失败、心跳陈旧并建议补跑；
-    确认窗口日期后用 ./run.sh once <日期> --profile marketing 补跑，
-    仅回传失败时用 ./run.sh once <日期> --profile marketing --spec 4。
+    确认窗口日期后用 ./run.sh once <日期> 补跑，
+    仅回传失败时用 ./run.sh once <日期> --spec 4。

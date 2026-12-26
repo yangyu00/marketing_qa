@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import tempfile
 import unittest
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 from marketing_qa import cli
@@ -14,16 +17,15 @@ from marketing_qa.runtime.scheduler import BatchFailedError
 
 class ArgsTest(unittest.TestCase):
     def test_valid_args(self):
-        args = cli.parse_args(["--once", "2026-12-24", "--profile", "marketing",
-                              "--spec", "3"])
+        args = cli.parse_args(["--once", "2026-12-24", "--spec", "3"])
         self.assertEqual(args.spec, 3)
         self.assertEqual(args.once, "2026-12-24")
 
     def test_invalid_args(self):
         cases = [
-            ["--spec", "5"], ["--spec", "2"], ["--once", "2026-12-24"],
-            ["--once", "2026-12-24", "--profile", "marketing", "--cleanup-only"],
-            ["--check", "--once", "2026-12-24", "--profile", "marketing"],
+            ["--spec", "5"], ["--spec", "2"],
+            ["--once", "2026-12-24", "--cleanup-only"],
+            ["--check", "--once", "2026-12-24"],
             ["--profile", "marketing"],
         ]
         for argv in cases:
@@ -62,15 +64,22 @@ class MainTest(unittest.TestCase):
         with patch.object(cli, "apply_env_file", side_effect=OSError("bad .env")):
             self.assertEqual(cli.main(["--check"]), 2)
 
+    def test_check_rejects_incomplete_layout(self):
+        from marketing_qa.config.settings import Settings
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("marketing_qa.config.settings.PROJECT_ROOT", Path(tmp)):
+            with self.assertRaises(ConfigurationError):
+                asyncio.run(cli.run(Settings.default(),
+                                    cli.parse_args(["--check"])))
+
     def test_budget_computation(self):
         from marketing_qa.config.settings import Settings
         from marketing_qa.runtime import budget
         s = Settings.default()
         self.assertGreater(budget.compute_batch_budget(s), budget.compute_upload_reserve(s))
         self.assertLessEqual(budget.batch_budget(s), s.schedule_cycle_seconds())
-        # 各业务线配额按线独立，总并发为启用线配额之和（口径在 cli.run 构造配额时落地）
-        self.assertEqual(sum(x.model_concurrency for x in {"marketing": s}.values()),
-                         s.model_concurrency)
+        # 单线总闸即该配置的并发上限
+        self.assertEqual(s.model_concurrency, 5)
 
 
 if __name__ == "__main__":

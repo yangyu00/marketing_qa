@@ -53,9 +53,11 @@ class BudgetTest(unittest.TestCase):
         s = Settings.default()
         cap = budget.batch_budget(s)
         retries = budget.effective_fetch_retries(s, cap)
+        per_attempt = budget.attempt_seconds(s)
+        self.assertEqual(per_attempt, s.interval_seconds + budget.SFTP_ATTEMPT_IO_OVERHEAD)
         self.assertLess(retries, s.retry_times)
-        self.assertLessEqual(retries * s.interval_seconds, budget.fetch_budget(s, cap))
-        self.assertEqual(retries, int(budget.fetch_budget(s, cap) // s.interval_seconds))
+        self.assertLessEqual(retries * per_attempt, budget.fetch_budget(s, cap))
+        self.assertEqual(retries, int(budget.fetch_budget(s, cap) // per_attempt))
 
     def test_execute_batch_uses_effective_retries(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -73,9 +75,17 @@ class BudgetTest(unittest.TestCase):
             self.assertEqual(seen["cfg"]["RETRY_TIMES"],
                              budget.effective_fetch_retries(s, budget.batch_budget(s)))
             self.assertLess(seen["cfg"]["RETRY_TIMES"], s.retry_times)
+            self.assertEqual(seen["cfg"]["NOMINAL_RETRY_TIMES"], s.retry_times)
 
 
 class CatchUpTest(unittest.TestCase):
+    def setUp(self):
+        cli._CATCH_UP_ATTEMPTED = False
+
+    @staticmethod
+    def _catch_up(settings, now=None):
+        return asyncio.run(cli._catch_up_if_missed(settings, now=now))
+
     def test_recent_due_daily(self):
         s = Settings.default()
         now = datetime(2026, 12, 26, 0, 30)  # 尚未到今日 01:05
@@ -97,7 +107,7 @@ class CatchUpTest(unittest.TestCase):
                 calls.append(trigger_time)
 
             with patch.object(cli, "_run_batch_cycle", fake_cycle):
-                asyncio.run(cli._catch_up_if_missed(s, now=now, attempted=set()))
+                self._catch_up(s, now=now)
             self.assertEqual(calls, [datetime(2026, 12, 26, 1, 10)])
 
     def test_existing_output_skips_catch_up(self):
@@ -111,22 +121,21 @@ class CatchUpTest(unittest.TestCase):
                 calls.append(trigger_time)
 
             with patch.object(cli, "_run_batch_cycle", fake_cycle):
-                asyncio.run(cli._catch_up_if_missed(s, now=now, attempted=set()))
+                self._catch_up(s, now=now)
             self.assertEqual(calls, [])
 
     def test_guard_allows_only_one_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             s = _settings(Path(tmp))
             now = datetime(2026, 12, 26, 2, 0)
-            guard: set[str] = set()
             calls = []
 
             async def fake_cycle(settings, trigger_time=None):
                 calls.append(trigger_time)
 
             with patch.object(cli, "_run_batch_cycle", fake_cycle):
-                asyncio.run(cli._catch_up_if_missed(s, now=now, attempted=guard))
-                asyncio.run(cli._catch_up_if_missed(s, now=now, attempted=guard))
+                self._catch_up(s, now=now)
+                self._catch_up(s, now=now)
             self.assertEqual(len(calls), 1)
 
 
@@ -161,7 +170,7 @@ class AlertParityTest(unittest.TestCase):
             root = Path(tmp)
             (root / "output").mkdir()
             now = datetime(2026, 12, 26, 12, 0, 0)
-            path = root / "output" / ".batch.marketing.status"
+            path = root / "output" / ".batch.status"
             path.write_text(json.dumps({
                 "heartbeat_at": now.isoformat(timespec="seconds"),
                 "stale_seconds": 300, "consecutive_failures": 2,
@@ -203,7 +212,7 @@ class AlertParityTest(unittest.TestCase):
             root = Path(tmp)
             (root / "output").mkdir()
             now = datetime(2026, 12, 26, 12, 0, 0)
-            (root / "output" / ".batch.marketing.status").write_text(json.dumps({
+            (root / "output" / ".batch.status").write_text(json.dumps({
                 "heartbeat_at": now.isoformat(timespec="seconds"),
                 "stale_seconds": 3600, "consecutive_failures": 1,
                 "last_error": "boom"}), encoding="utf-8")

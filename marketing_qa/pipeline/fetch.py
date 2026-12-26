@@ -94,4 +94,7 @@ async def sftp_get(config):
             if wait_seconds > 0:
                 await asyncio.sleep(wait_seconds)
 
-    raise SftpFetchError(f"远端输入文件在 {retry_times} 次轮询后仍不可用: {remote_path}")
+    nominal = config.get("NOMINAL_RETRY_TIMES", retry_times)
+    raise SftpFetchError(
+        f"远端输入文件在 {retry_times} 次生效轮询后仍不可用"
+        f"（名义 {nominal} 次，生效值由批次预算截断）: {remote_path}")

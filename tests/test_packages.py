@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from marketing_qa.contract.qa_io import QaInput
-from marketing_qa.profiles import get_profile
+from marketing_qa.profiles import MARKETING_PROFILE
 from marketing_qa.profiles.marketing import packages
 from marketing_qa.profiles.marketing.text import qa01, qa03, qa05, qa06, qa07
 from marketing_qa.prompts.registry import PromptRegistry
@@ -13,7 +13,7 @@ from marketing_qa.prompts.registry import PromptRegistry
 
 class PackagesTest(unittest.TestCase):
     def test_registry_covers_all_contract_types(self):
-        registry = get_profile("marketing").prompt_registry
+        registry = MARKETING_PROFILE.prompt_registry
         self.assertEqual(sorted(k for k, _ in registry.list_packages()),
                          sorted(packages.PACKAGE_TYPE_IDS))
         self.assertEqual(len(packages.PACKAGE_TYPE_IDS), 9)
@@ -32,7 +32,7 @@ class PackagesTest(unittest.TestCase):
         self.assertIn("客户拒绝回电", qa07.SYS_PROMPT)
 
     def test_template_args_have_declared_slots(self):
-        registry = get_profile("marketing").prompt_registry
+        registry = MARKETING_PROFILE.prompt_registry
         for _, package in registry.list_packages():
             with self.subTest(package=package.type_ids):
                 for name in package.prompt_args:
@@ -41,7 +41,7 @@ class PackagesTest(unittest.TestCase):
                                    or name in package.slot_map, name)
 
     def test_user_prompt_renders_without_placeholders(self):
-        registry = get_profile("marketing").prompt_registry
+        registry = MARKETING_PROFILE.prompt_registry
         values = ["301", "2026-12-24", "13900000000", "烟台", "flow-1",
                   "坐席文本", "客户文本"] + ["\\N"] * 30 + ["尾列业务定义"]
         qa = QaInput(values)
@@ -54,7 +54,7 @@ class PackagesTest(unittest.TestCase):
 
     def test_mirror_dict_targets_are_res_fields(self):
         from marketing_qa.contract.qa_io import RES_FIELDS
-        registry = get_profile("marketing").prompt_registry
+        registry = MARKETING_PROFILE.prompt_registry
         for _, package in registry.list_packages():
             values = list(package.mirror_dict.values())
             self.assertTrue(all(v in RES_FIELDS for v in values))

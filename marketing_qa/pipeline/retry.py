@@ -1,7 +1,8 @@
 """阶段 3：对 ERROR 明细做有限轮重分析。
 
 - 轮数与间隔来自 ``MQ_RETRY_ROUNDS`` / ``MQ_RETRY_INTERVAL_SECONDS``；
-- 每轮把成功行追加到主产物、剩余行原子写回 ERROR（ERROR_BAK 轮转）；
+- 每轮把成功行追加到主产物、剩余行原子写回 ERROR，两份 .part 同批提交
+  （``atomic_write_pair``：ERROR 先轮转、主产物后提交，后者失败时 ERROR 复原）；
 - 无找回行的轮次不重写任何正式文件：ERROR 集合不变，跳过主产物全量复制与明细轮转；
 - 与阶段 2 共用提示词注册中心、模型客户端、跨进程配额与分块处理流程；
 - 有找回行时主产物按「流式复制旧内容 + 逐行追加 → .part → os.replace」原子写出；
@@ -16,7 +17,7 @@ import logging
 import os
 import shutil
 
-from marketing_qa.common.atomic_io import atomic_text_write
+from marketing_qa.common.atomic_io import atomic_write_pair
 from marketing_qa.contract.avl_reader import read_fixed_field_tsv
 
 from ._batch_process import iter_row_results, tsv_line
@@ -59,7 +60,6 @@ async def retry_on_error(config):
     interval = float(config["RETRY_INTERVAL_SECONDS"])
     error_path = config["ERROR_PATH"]
     output_path = config["OUTPUT_PATH"]
-    bak_path = config["ERROR_BAK_PATH"]
     expected_columns = int(config["INPUT_COLUMN_COUNT"])
     client = config["MODEL_CLIENT"]
 
@@ -74,28 +74,27 @@ async def retry_on_error(config):
             await asyncio.sleep(interval)
         recovered = 0
         remaining = 0
-        # commit 在 contextmanager 退出时读取 recovered 的最终值：本轮无找回行则
-        # 主产物与 ERROR 明细都不提交，.part 直接清理，省掉一次全量复制与轮转。
-        with atomic_text_write(output_path, commit=lambda: recovered > 0) as csv_file:
+        # commit 在上下文退出时读取 recovered 的最终值：本轮无找回行则
+        # 主产物与 ERROR 明细都不提交，两份 .part 直接清理，省掉一次全量复制。
+        with atomic_write_pair(output_path, error_path,
+                               commit=lambda: recovered > 0) as (csv_file, error_file):
             if os.path.exists(output_path):
                 with open(output_path, "r", encoding="utf-8") as existing:
                     shutil.copyfileobj(existing, csv_file)
-            with atomic_text_write(bak_path, commit=lambda: recovered > 0) as bak_file:
-                async for result in iter_row_results(
-                        config, client, error_path, expected_columns,
-                        error_cls=RetryStageError):
-                    if result.status == "ok":
-                        csv_file.write(f"{result.output}\n")
-                        recovered += 1
-                    else:
-                        bak_file.write(tsv_line(result.raw))
-                        remaining += 1
+            async for result in iter_row_results(
+                    config, client, error_path, expected_columns,
+                    error_cls=RetryStageError):
+                if result.status == "ok":
+                    csv_file.write(f"{result.output}\n")
+                    recovered += 1
+                else:
+                    error_file.write(tsv_line(result.raw))
+                    remaining += 1
 
         if not recovered:
             logger.info("第 %d/%d 轮重分析无找回行，跳过主产物与 ERROR 明细重写",
                         round_no, rounds)
             continue
-        os.replace(bak_path, error_path)
         total_recovered += recovered
         logger.info("第 %d/%d 轮重分析：找回 %d 行，剩余 ERROR %d 行",
                     round_no, rounds, recovered, remaining)

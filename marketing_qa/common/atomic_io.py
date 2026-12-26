@@ -3,7 +3,8 @@
 临时文件名带 PID 与递增序号，文件名以 ``.part`` 结尾，保留期清理的活跃残留
 保护规则生效；序号与远端回传侧同口径（见 clients/sftp_client.py::upload），
 避免超时残留的同步下载线程与新一轮重试写同一个半成品。
-本模块位于 ``common`` 层，供 ``pipeline`` 与 ``runtime`` 共同向下依赖。
+本模块位于 ``common`` 层，供 ``pipeline`` 与 ``runtime`` 共同向下依赖；
+``atomic_write_pair`` 额外承担「两份产出必须同时提交」的场景。
 """
 
 from __future__ import annotations
@@ -49,6 +50,46 @@ def atomic_text_write(path, *, commit: Callable[[], bool] | None = None):
             committed = True
     finally:
         if not committed:
+            try:
+                os.remove(tmp)
+            except FileNotFoundError:
+                pass
+
+
+@contextlib.contextmanager
+def atomic_write_pair(first, second, *, commit: Callable[[], bool] | None = None):
+    """产出两份 .part 句柄；commit 为真时以「second 先、first 后」同批原子提交。
+
+    用于「主产物追加找回行 + ERROR 明细轮转」这类必须同时生效的写出：
+    second 的旧内容用同目录硬链接备份（不复制数据），first 提交失败时把 second
+    复原，避免「主产物没追加、ERROR 却已剔除找回行」的数据丢失；
+    不提交或任一步异常时，两份 .part 与备份一律清理，不留可误读的半成品。
+    """
+    tmp_first = part_path(first)
+    tmp_second = part_path(second)
+    backup: str | None = None
+    try:
+        with (open(tmp_first, "w", encoding="utf-8", newline="") as f_first,
+              open(tmp_second, "w", encoding="utf-8", newline="") as f_second):
+            yield f_first, f_second
+        if commit is None or commit():
+            if os.path.exists(second):
+                backup = part_path(second)
+                os.link(second, backup)
+            os.replace(tmp_second, second)
+            try:
+                os.replace(tmp_first, first)
+            except BaseException:
+                if backup is not None:
+                    os.replace(backup, second)
+                    backup = None
+                elif os.path.exists(second):
+                    os.remove(second)
+                raise
+    finally:
+        for tmp in (tmp_first, tmp_second, backup):
+            if tmp is None:
+                continue
             try:
                 os.remove(tmp)
             except FileNotFoundError:

@@ -156,7 +156,7 @@ class HealthcheckTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "output").mkdir()
-            path = root / "output" / ".batch.marketing.status"
+            path = root / "output" / ".batch.status"
             now = datetime(2026, 12, 26, 12, 0, 0)
             path.write_text(json.dumps({"heartbeat_at": now.isoformat(timespec="seconds"),
                                         "stale_seconds": 300}), encoding="utf-8")
@@ -170,10 +170,21 @@ class HealthcheckTest(unittest.TestCase):
 
     def test_no_status_file_is_healthy(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(healthcheck, "_PROC_CMDLINE", Path(tmp) / "none"):
-                ok, reason = healthcheck.check(root=Path(tmp))
+            root = Path(tmp)
+            (root / "output").mkdir()
+            with patch.object(healthcheck, "_PROC_CMDLINE", root / "none"):
+                ok, reason = healthcheck.check(root=root)
                 self.assertTrue(ok)
                 self.assertIn("启动期", reason)
+
+    def test_missing_status_dir_is_unhealthy(self):
+        """脱卷 / 挂卷未挂载不能再用「启动期」掩盖。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(healthcheck, "_PROC_CMDLINE", root / "none"):
+                ok, reason = healthcheck.check(root=root)
+                self.assertFalse(ok)
+                self.assertIn("状态目录不存在", reason)
 
 
 class RetentionTest(unittest.TestCase):
@@ -215,13 +226,14 @@ class RetentionTest(unittest.TestCase):
             self.assertTrue(result["dry_run"])
             self.assertEqual(len(result["candidates"]), 1)
 
-    def test_cleanup_many_equivalent(self):
+    def test_single_scan_covers_details(self):
         now = datetime(2026, 12, 26)
         with tempfile.TemporaryDirectory() as tmp:
             s = _settings(Path(tmp), MQ_RETENTION_DAYS=1)
             self._touch(s.local_output_dir / s.skip_filename(datetime(2020, 1, 1)))
-            result = retention.cleanup_many([s], now=now)
-            self.assertEqual(len(result["removed"]), 1)
+            self._touch(s.local_input_dir / s.input_filename(datetime(2020, 1, 1)))
+            result = retention.cleanup(s, now=now)
+            self.assertEqual(len(result["removed"]), 2)
 
     def test_profile_scope_keeps_other_prefixes(self):
         now = datetime(2026, 12, 26)
@@ -258,11 +270,11 @@ class OrphanShardTest(unittest.TestCase):
             root = Path(tmp)
             (root / "output").mkdir()
             now = datetime(2026, 12, 26, 12, 0, 0)
-            old = root / "output" / ".batch.marketing.once.status"
+            old = root / "output" / ".batch.once.status"
             old.write_text(json.dumps({
                 "owner": "once", "heartbeat_at": now.isoformat(timespec="seconds"),
                 "stale_seconds": 300}), encoding="utf-8")
-            resident = root / "output" / ".batch.marketing.status"
+            resident = root / "output" / ".batch.status"
             resident.write_text(json.dumps({
                 "heartbeat_at": now.isoformat(timespec="seconds"),
                 "stale_seconds": 300}), encoding="utf-8")
@@ -275,7 +287,7 @@ class OrphanShardTest(unittest.TestCase):
             root = Path(tmp)
             (root / "output").mkdir()
             now = datetime(2026, 12, 26, 12, 0, 0)
-            fresh = root / "output" / ".batch.marketing.once.status"
+            fresh = root / "output" / ".batch.once.status"
             fresh.write_text(json.dumps({
                 "owner": "once", "heartbeat_at": now.isoformat(timespec="seconds"),
                 "stale_seconds": 300}), encoding="utf-8")

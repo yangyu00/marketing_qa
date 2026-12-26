@@ -13,7 +13,7 @@ from marketing_qa.config.settings import (
     contract_fields,
     reject_contract_overrides,
 )
-from marketing_qa.profiles import PROFILE_NAMES, get_profile
+from marketing_qa.profiles import MARKETING_PROFILE, PROFILE_NAME
 
 
 class ConfigSourcesTest(unittest.TestCase):
@@ -48,8 +48,8 @@ class ConfigSourcesTest(unittest.TestCase):
     def test_contract_fields_come_from_reserved_and_patch(self):
         contract = contract_fields()
         self.assertTrue(cfg._PROFILE_RESERVED_FIELDS.issubset(contract))
-        for name in PROFILE_NAMES:
-            self.assertTrue(set(get_profile(name).setting_defaults).issubset(contract))
+        self.assertEqual(PROFILE_NAME, "marketing")
+        self.assertTrue(set(MARKETING_PROFILE.setting_defaults).issubset(contract))
 
     def test_contract_overrides_are_rejected(self):
         for key in ("MQ_INPUT_PREFIX", "MQ_UPDATE_HOUR", "MQ_TYPE_IDS",
@@ -73,7 +73,7 @@ class ConfigSourcesTest(unittest.TestCase):
         s = Settings.default()
         self.assertEqual(s.profile, "marketing")
         self.assertEqual(s.input_prefix, "F09243")
-        self.assertEqual(s.type_ids, get_profile("marketing").setting_defaults["type_ids"])
+        self.assertEqual(s.type_ids, MARKETING_PROFILE.setting_defaults["type_ids"])
         bare = Settings()
         self.assertEqual(bare.input_prefix, "")
         self.assertEqual(bare.type_ids, frozenset())

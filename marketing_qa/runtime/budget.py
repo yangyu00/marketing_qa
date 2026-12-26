@@ -7,16 +7,11 @@
 
 from __future__ import annotations
 
-from marketing_qa.clients.sftp_client import (
-    AUTH_TIMEOUT,
-    BANNER_TIMEOUT,
-    CHANNEL_TIMEOUT,
-    CONNECT_TIMEOUT,
-)
+from marketing_qa.clients.sftp_client import SFTP_TIMEOUT_TOTAL
 
 FINISH_MARGIN_SECONDS = 300
-SFTP_ATTEMPT_IO_OVERHEAD = (CONNECT_TIMEOUT + BANNER_TIMEOUT
-                            + AUTH_TIMEOUT + CHANNEL_TIMEOUT)
+# 单次取数尝试的 IO 开销：与 sftp_client 的固定超时合计同源，不在此重算
+SFTP_ATTEMPT_IO_OVERHEAD = SFTP_TIMEOUT_TOTAL
 
 # 取数窗口最多占批次上限的比例；剩余留给阶段 2~4 与收尾
 FETCH_WINDOW_RATIO = 1 / 3
@@ -59,18 +54,26 @@ def batch_budget(settings) -> float:
                cycle - FINISH_MARGIN_SECONDS)
 
 
-def effective_fetch_retries(settings, max_seconds: float | None = None) -> int:
-    """生效轮询次数：把名义 RETRY_TIMES 截断到取数窗口能容纳的次数。
+def attempt_seconds(settings) -> float:
+    """单次取数尝试的保守耗时：轮询间隔 + 固定 IO 开销。
 
-    名义 ``retry_times × interval_seconds`` 只用于理论容量对照；实际由
-    ``FETCH_DEADLINE`` 截断后再轮询会打出「第 x/120 次」这类误导日志，
-    这里让 sftp_get 的日志分母与生效预算一致。
+    与 ``compute_batch_budget`` 的理论预算同口径，供生效轮询截断和日志分母使用。
+    """
+    return float(settings.interval_seconds) + SFTP_ATTEMPT_IO_OVERHEAD
+
+
+def effective_fetch_retries(settings, max_seconds: float | None = None) -> int:
+    """生效轮询次数：把名义 RETRY_TIMES 截断到取数窗口能容纳的尝试次数。
+
+    名义 ``retry_times`` 只用于理论容量对照；分母必须连同每次 SFTP 握手的固定
+    超时一起算，否则「生效次数 × 实际单次耗时」会超出取数窗口，日志分母与
+    ``FETCH_DEADLINE`` 看似一致实则对不上。
     """
     window = fetch_budget(settings, max_seconds)
-    interval = float(settings.interval_seconds)
-    if interval <= 0 or window <= 0:
+    per_attempt = attempt_seconds(settings)
+    if per_attempt <= 0 or window <= 0:
         return 0
-    return min(int(settings.retry_times), int(window // interval))
+    return min(int(settings.retry_times), int(window // per_attempt))
 
 
 def fetch_budget(settings, max_seconds: float | None = None) -> float:

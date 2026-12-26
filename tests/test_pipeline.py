@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import os
 import tempfile
 import unittest
 from datetime import datetime
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 from marketing_qa.cli import run_pipeline
 from marketing_qa.config.settings import Settings
+from marketing_qa.contract.qa_io import INPUT_COLUMN_COUNT
 from marketing_qa.pipeline import _batch_process
 from marketing_qa.runtime.scheduler import BatchFailedError
 
@@ -71,7 +73,7 @@ class PipelineOfflineTest(unittest.TestCase):
             out = s.output_path(TRIGGER)
             rows = _tsv(out)
             self.assertEqual(len(rows), 6)
-            self.assertTrue(all(len(r) == 38 for r in rows))
+            self.assertTrue(all(len(r) == INPUT_COLUMN_COUNT for r in rows))
             self.assertEqual([r[0][:3] for r in rows],
                              ["301", "401", "302", "101", "103", "102"])
             self.assertTrue(all(any(r[8:]) for r in rows))
@@ -102,7 +104,7 @@ class PipelineOfflineTest(unittest.TestCase):
             self._run_spec(s, 2, _empty_batch)
             self.assertEqual(_tsv(s.output_path(TRIGGER)), [])
             self.assertEqual(len(_raw_rows(s.error_path(TRIGGER))), 6)
-            self.assertTrue(all(len(r) == 38 for r in _raw_rows(s.error_path(TRIGGER))))
+            self.assertTrue(all(len(r) == INPUT_COLUMN_COUNT for r in _raw_rows(s.error_path(TRIGGER))))
             self.assertFalse(list(s.local_output_dir.glob("*.part")))
 
     def test_empty_ratio_guard_blocks_batch(self):
@@ -168,6 +170,34 @@ class PipelineOfflineTest(unittest.TestCase):
             self.assertEqual(len(_tsv(s.skip_path(TRIGGER))), 1)
             self.assertEqual(len(_tsv(s.output_path(TRIGGER))), 1)
             self.assertEqual(_tsv(s.skip_path(TRIGGER))[0][0], "999")
+
+    def test_commit_failure_keeps_error_and_main_product(self):
+        """主产物提交失败时 ERROR 必须复原，不能既丢找回行又不追加主产物。"""
+        import marketing_qa.common.atomic_io as atomic_io
+        from marketing_qa.runtime.scheduler import BatchFailedError as BFE
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._settings(Path(tmp), MQ_MAX_EMPTY_QA_RATIO=1,
+                               MQ_RETRY_INTERVAL_SECONDS=0)
+            self._prepare(s)
+            self._run_spec(s, 2, _empty_batch)
+            before = s.error_path(TRIGGER).read_text(encoding="utf-8")
+            real_replace = os.replace
+            blocked = []
+
+            def flaky_replace(src, dst):
+                if str(dst) == str(s.output_path(TRIGGER)) and not blocked:
+                    blocked.append(dst)
+                    raise OSError("模拟主产物提交失败")
+                return real_replace(src, dst)
+
+            with patch.object(_batch_process, "async_llm_batch_queries", _fake_batch), \
+                 patch.object(atomic_io.os, "replace", flaky_replace):
+                with self.assertRaises(BFE):
+                    asyncio.run(run_pipeline(s, TRIGGER, spec=3))
+            self.assertEqual(s.error_path(TRIGGER).read_text(encoding="utf-8"), before)
+            self.assertEqual(_tsv(s.output_path(TRIGGER)), [])
+            self.assertEqual(len(_raw_rows(s.error_path(TRIGGER))), 6)
+            self.assertFalse(list(s.local_output_dir.glob("*.part")))
 
     def test_column_mismatch_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
