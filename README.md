@@ -212,7 +212,7 @@ cp 成 `.env`**（契约键会触发拒绝）。
 | 可观测 | `MQ_STATUS_HEARTBEAT_SECONDS` / `MQ_STATUS_STALE_SECONDS` | 60 / 300 | 批次/空闲心跳间隔 / 健康检查陈旧阈值；stale 必须大于心跳 |
 | 取消收尾 | `MQ_CANCEL_GRACE_SECONDS` | 5 | 批次取消后、释放跨进程锁前给残留 IO 的收尾窗口 |
 | 项目根 | `MQ_PROJECT_ROOT` | 启动时 cwd | 从别处启动或安装到 site-packages 后在进程环境变量中显式指定；写在 `.env` 里不生效 |
-| 补跑 | `MQ_CATCH_UP_ON_START` | true | 日/月线通用：最近窗口已过触发时刻且产物缺失时补跑一次，每线每进程最多一次 |
+| 补跑 | `MQ_CATCH_UP_ON_START` | true | 日/月线通用：最近窗口已过触发时刻且产物缺失时补跑一次，每线每进程最多一次；触发时刻距今超过 3 天（CATCH_UP_MAX_LATE_SECONDS = 3×24×3600 秒）的窗口不再补跑 |
 | 清理 | `MQ_RETENTION_DAYS` / `MQ_RETENTION_DRY_RUN` | 30 / false | 本地产物保留期与演练开关 |
 | 故障保护 | `MQ_MAX_EMPTY_QA_RATIO` | 0.2 | 空结果占比超过该比例即判批次失败、不回传；0~1，设 1 可临时关闭 |
 | SFTP | `MQ_SFTP_PORT` | 22 | 端口（出站对端端口，非监听端口） |

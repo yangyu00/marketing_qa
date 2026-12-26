@@ -3,8 +3,7 @@
 - 轮数与间隔来自 ``MQ_RETRY_ROUNDS`` / ``MQ_RETRY_INTERVAL_SECONDS``；
 - 每轮把成功行追加到主产物、剩余行原子写回 ERROR（ERROR_BAK 轮转）；
 - 与阶段 2 共用提示词注册中心、模型客户端、跨进程配额与分块处理流程；
-- 主产物改为「流式复制旧内容 + 逐行追加 → .part → os.replace」，仍是原子语义，
-  但不再把整个文件读进内存，也不再为每轮重写一份全量字符串列表。
+- 主产物按「流式复制旧内容 + 逐行追加 → .part → os.replace」原子写出。
 """
 
 from __future__ import annotations

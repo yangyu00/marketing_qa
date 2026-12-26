@@ -20,7 +20,6 @@ QA07_TYPE_IDS = ("302",)
 
 # 输出契约只有 res_1..res_30 共 30 列，每个行为占「结果 + 说明」两列，
 # 故 qa01 最多承载 15 个行为；文案当前声明 7 个违规行为，余量留给扩展。
-# 不再生成 res_31..res_60 —— 那 30 项过去会被 QaOutput.parse 静默丢弃。
 QA01_MAX_BEHAVIORS = 15
 _QA01_MIRROR_DICT = {
     key: value

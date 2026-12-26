@@ -48,7 +48,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     使 CLI 与 HEALTHCHECK 短命进程读到同一份路径口径；
     --env-file 只影响当前 CLI 进程，适合一次性自检 / 补跑。
   * 契约键（命名/调度/轮询/目录/类型集合）由
-    marketing_qa/profiles/marketing/__init__.py::SETTING_DEFAULTS 定死，
+    marketing_qa/profiles/marketing/__init__.py::SETTING_DEFAULTS 差异补丁
+    与 marketing_qa/config/defaults.py 平台公共默认共同定死，
     出现在 .env 或进程环境里会直接报配置错（退出码 2）。
   * 环境变量清单（run.sh 读取，全部可覆盖）：
       IMAGE, CONTAINER_NAME, WORKING_DIR, PROJECT_ROOT_OVERRIDE,
@@ -59,8 +60,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
       全局选项 --seccomp <值> 与 SECCOMP_OPT 等价。
   * 未设置或留空时由 run.sh 的变量赋值行回落默认值（见 usage() 与第 7 节参数速查）；
     DETACH 只允许 0/1、STARTUP_CHECK_SECONDS 只允许非负整数，越界以退出码 2 退出。
-  * 端口解析口径「命令行 > .env > 默认」在本项目没有落点：
-    没有进程监听端口，MQ_SFTP_PORT 与 MQ_MODEL_BASE_URL 里的端口都是出站对端端口，
+  * 没有进程监听端口，MQ_SFTP_PORT 与 MQ_MODEL_BASE_URL 里的端口都是出站对端端口，
     因此 run.sh 不解析端口、不拼 -p；-e TZ=${TZ_VALUE} 固定注入，默认 Asia/Shanghai。
 
 
@@ -79,14 +79,14 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     test            python3 -m unittest discover -s tests -v 离线回归
     shell           进入 /bin/sh（仅标准 Dockerfile 镜像有 shell）
     logs            跟踪常驻容器日志（docker logs -f，不停容器）
-    stop            归档日志后停止并删除常驻容器（释放容器名）
+    stop（或 rm）   归档日志后停止并删除常驻容器（释放容器名）
     help            显示 usage()
 
   --spec 四步含义：1=sftp_get，2=generate_qa，3=retry_on_error，4=sftp_put。
 
   DETACH 默认 1（后台）：docker run -d，不加 --rm，失败时容器与日志都保留；
   DETACH=0 为前台：加 --rm -i [-t]，退出即清理。
-  一次性/交互模式（once/check/cli/exec/cleanup/test/shell）在未显式设 DETACH 时
+  一次性/交互模式（once/check/cli/exec/cleanup/alert/test/shell）在未显式设 DETACH 时
   自动保持前台；需要后台跑一次性任务请显式 DETACH=1。
   示例：
     ./run.sh
@@ -120,7 +120,6 @@ marketing_qa 容器运行说明（run.sh 使用手册）
 
 5. 端口口径
 -----------
-  与端口无关但会注入的是 -e TZ=${TZ_VALUE}（默认 Asia/Shanghai），
   调度时刻与文件名内 14 位时间戳按进程本地时间计算。
 
 
@@ -187,7 +186,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     retry_on_error 有限轮重分析；占比超过 MQ_MAX_EMPTY_QA_RATIO 时批次直接失败、
     不回传，避免把空结果交给下游。
   * 回传中断：认证/信道类故障快速失败（退出码 2），连接暂不可用与传输中断
-    按 MQ_UPLOAD_RETRY_TIMES 重试；远端 .part 残留需由远端侧保留策略处理。
+    按 MQ_UPLOAD_RETRY_TIMES 重试；put 失败会先清理远端 .part，清理失败时残留由远端侧保留策略处理。
   * 产物没落正式名：检查 output/ 下是否有 .part 残留（1 小时内受保护），
     以及 .batch.marketing.lock 是否被另一实例持有（补跑会拒绝执行）。
   * 批次失败 / 疑似漏跑：`./run.sh alert` 会打印连续失败、心跳陈旧并建议补跑；

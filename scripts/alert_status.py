@@ -25,7 +25,7 @@ from marketing_qa.runtime import status as batch_status  # noqa: E402
 
 
 def status_dirs(root: Path | None = None) -> list[Path]:
-    """兼容别名：状态目录解析已下沉到 runtime.status.configured_status_dirs。"""
+    """状态目录解析复用 runtime.status.configured_status_dirs。"""
     return batch_status.configured_status_dirs(root)
 
 
