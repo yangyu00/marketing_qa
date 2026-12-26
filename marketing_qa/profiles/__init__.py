@@ -60,7 +60,7 @@ def get_profile(name: str) -> Profile:
     builder = _PROFILE_BUILDERS.get(name)
     if builder is None:
         raise ValueError(
-            f"未知业务线 MQ_PROFILE={name!r}，可选：{', '.join(PROFILE_NAMES)}"
+            f"未知业务线 {name!r}，可选：{', '.join(PROFILE_NAMES)}"
         )
     profile = builder()
     if profile.name != name:

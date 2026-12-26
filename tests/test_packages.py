@@ -55,19 +55,31 @@ class PackagesTest(unittest.TestCase):
     def test_mirror_dict_targets_are_res_fields(self):
         from marketing_qa.contract.qa_io import RES_FIELDS
         registry = get_profile("marketing").prompt_registry
-        import re
         for _, package in registry.list_packages():
             values = list(package.mirror_dict.values())
-            self.assertTrue(any(v in RES_FIELDS for v in values))
+            self.assertTrue(all(v in RES_FIELDS for v in values))
             for value in values:
                 self.assertRegex(value, r"^res_\d+$")
 
-    def test_qa01_mirror_covers_30_pairs(self):
+    def test_qa01_mirror_fits_output_columns(self):
+        from marketing_qa.contract.qa_io import RES_FIELDS
         package = packages.prompt_registry.get("101")
         self.assertEqual(package.mirror_dict["res_1"], "res_1")
         self.assertEqual(package.mirror_dict["reason_1"], "res_2")
-        self.assertEqual(package.mirror_dict["res_30"], "res_59")
-        self.assertEqual(len(package.mirror_dict), 60)
+        self.assertEqual(package.mirror_dict["res_15"], "res_29")
+        self.assertEqual(package.mirror_dict["reason_15"], "res_30")
+        self.assertEqual(len(package.mirror_dict), 30)
+        self.assertTrue(set(package.mirror_dict.values()).issubset(set(RES_FIELDS)))
+
+    def test_star_import_is_clean(self):
+        namespace = {}
+        exec("from marketing_qa.profiles.marketing.packages import *", namespace)
+        self.assertIn("prompt_registry", namespace)
+        self.assertNotIn("Template", namespace)
+
+    def test_out_of_range_mirror_is_rejected(self):
+        with self.assertRaises(ValueError):
+            packages._validate_mirror({"x": "res_31"}, "test")
 
 
 if __name__ == "__main__":

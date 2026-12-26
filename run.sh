@@ -96,6 +96,7 @@ usage() {
   cli <参数...>        透传参数给 python3 -m marketing_qa（独立容器）
   exec <命令...>       透传任意命令覆盖 CMD（独立容器；scratch 归档镜像用它替代 shell）
   cleanup             python3 -m marketing_qa --cleanup-only 保留期清理（独立容器）
+  alert               python3 scripts/alert_status.py 按状态文件告警（供编排层周期调用）
   test                python3 -m unittest discover -s tests -v 离线回归（独立容器）
   shell               进入 /bin/sh（独立容器；仅标准 Dockerfile 镜像有 shell）
   logs                跟踪常驻容器日志（docker logs -f，不停容器）
@@ -130,7 +131,11 @@ usage() {
   自定义 .env 路径请用 MARKETING_QA_ENV_FILE 指定（run.sh 注入 -e 供 HEALTHCHECK 读到）；
   --env-file 只影响当前 CLI 进程，适合一次性自检/补跑。
 
-一次性/交互模式（once/check/cli/exec/cleanup/test/shell）未显式设 DETACH 时自动保持前台。
+告警闭环（编排层周期调用，例如 crontab 每 5 分钟）:
+  */5 * * * * cd <项目根> && ./run.sh alert >/dev/null || 通知值班
+  ./run.sh alert --max-consecutive 2
+
+一次性/交互模式（once/check/cli/exec/cleanup/alert/test/shell）未显式设 DETACH 时自动保持前台。
 后台模式不使用 --rm：启动失败时容器与日志都保留，排查用 ./run.sh logs 或
 less output/run.log；排查完 ./run.sh stop，下次 ./run.sh 会归档旧日志再重建。
 
@@ -178,6 +183,7 @@ case "$MODE" in
         CMD=("$@")
         ;;
     cleanup)    CMD=(python3 -m marketing_qa --cleanup-only) ;;
+    alert)      CMD=(python3 scripts/alert_status.py "$@") ;;
     test)       CMD=(python3 -m unittest discover -s tests -v) ;;
     shell)      CMD=(/bin/sh) ;;
     logs)
@@ -204,11 +210,11 @@ esac
 
 if [[ "$DETACH_EXPLICIT" == "0" ]]; then
     case "$MODE" in
-        once|check|cli|exec|cleanup|test|shell) DETACH=0 ;;
+        once|check|cli|exec|cleanup|alert|test|shell) DETACH=0 ;;
     esac
 fi
 case "$MODE" in
-    once|check|cli|exec|cleanup|test|shell)
+    once|check|cli|exec|cleanup|alert|test|shell)
         ACTIVE_CONTAINER_NAME="${CONTAINER_NAME}-task-$(date +%Y%m%d%H%M%S)-$$" ;;
     *) prepare_name ;;
 esac

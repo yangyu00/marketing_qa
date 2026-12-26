@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from marketing_qa.cli import run_pipeline
 from marketing_qa.config.settings import Settings
-from marketing_qa.pipeline import generate
+from marketing_qa.pipeline import _batch_process
 from marketing_qa.runtime.scheduler import BatchFailedError
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -60,7 +60,7 @@ class PipelineOfflineTest(unittest.TestCase):
                            else content.encode("utf-8"))
 
     def _run_spec(self, settings, spec, batch=None):
-        with patch.object(generate, "async_llm_batch_queries", batch or _fake_batch):
+        with patch.object(_batch_process, "async_llm_batch_queries", batch or _fake_batch):
             asyncio.run(run_pipeline(settings, TRIGGER, spec=spec))
 
     def test_spec2_generates_detail_file(self):

@@ -92,11 +92,13 @@ class SettingsTest(unittest.TestCase):
         declared = {spec.attr for spec in cfg._SETTINGS_FIELDS} | \
                    {f"model_{spec.attr}" for spec in cfg._MODEL_FIELDS} | \
                    {f"sftp_{spec.attr}" for spec in cfg._SFTP_FIELDS}
-        special = {"update_day_of_month", "type_ids", "local_input_dir",
+        # profile 由 resolve_profiles() 显式下传，不再是 env 声明项
+        special = {"profile", "update_day_of_month", "type_ids", "local_input_dir",
                   "local_output_dir", "sftp", "model"}
         for f in dataclasses.fields(Settings):
             if f.name not in special:
                 self.assertIn(f.name, declared, f.name)
+        self.assertNotIn("MQ_PROFILE", set(cfg._KEY_BY_ATTR.values()))
 
 
 if __name__ == "__main__":

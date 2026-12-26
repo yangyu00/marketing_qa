@@ -64,8 +64,10 @@ class MainTest(unittest.TestCase):
 
     def test_budget_computation(self):
         from marketing_qa.config.settings import Settings
+        from marketing_qa.runtime import budget
         s = Settings.default()
-        self.assertGreater(cli.compute_batch_budget(s), cli.compute_upload_reserve(s))
+        self.assertGreater(budget.compute_batch_budget(s), budget.compute_upload_reserve(s))
+        self.assertLessEqual(budget.batch_budget(s), s.schedule_cycle_seconds())
         self.assertEqual(cli.global_model_concurrency({"marketing": s}), s.model_concurrency)
 
 

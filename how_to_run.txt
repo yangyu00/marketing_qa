@@ -13,6 +13,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   「主要路由」在本项目等价于 CLI 路径与文件流水线：
     python3 -m marketing_qa --check / --once DATE --profile marketing [--spec 1|2|3|4]
     python3 -m marketing_qa --cleanup-only
+    python3 scripts/alert_status.py / ./run.sh alert
     python3 -m unittest discover -s tests -v
     流水线 sftp_get → generate_qa → retry_on_error → sftp_put
     （离线回归由假模型注入跑通，不连外部服务）
@@ -74,6 +75,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     cli <参数...>    透传参数给 python3 -m marketing_qa
     exec <命令...>   透传任意命令覆盖 CMD
     cleanup         python3 -m marketing_qa --cleanup-only 保留期清理
+    alert           python3 scripts/alert_status.py 按状态文件告警（供编排层周期调用）
     test            python3 -m unittest discover -s tests -v 离线回归
     shell           进入 /bin/sh（仅标准 Dockerfile 镜像有 shell）
     logs            跟踪常驻容器日志（docker logs -f，不停容器）
@@ -133,17 +135,26 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     触发整容器重启）。
   * 状态文件 output/.batch.<线>.status 记录 phase / heartbeat_at / last_result /
     last_error / consecutive_failures；常驻批次失败不退出进程，编排层按此告警。
+  * 启动与监督重启后，启动补跑检测最近窗口产物缺失会按漏掉窗口的触发时刻自动
+    补跑一次（日/月线通用，MQ_CATCH_UP_ON_START 可关）；回传阶段失败时主产物已
+    落正式名，不重做生成，用 --once --spec 4 定点重传。
   * 自检与排障命令：
       ./run.sh check                     # 配置摘要（不创建目录、不连外部服务）
       ./run.sh test                      # 全离线 unittest 套件
       ./run.sh once 2026-12-24 --profile marketing --spec 2   # 只跑生成阶段
       ./run.sh exec python3 -m marketing_qa.runtime.healthcheck
-      python3 scripts/alert_status.py    # 按状态文件输出告警
+      ./run.sh alert                     # 按状态文件输出告警（编排层周期调用）
+      python3 scripts/alert_status.py
 
   验收成功信号：`./run.sh test` / `python3 -m unittest discover -s tests -v`
   以退出码 0 结束；`./run.sh check` 打印「配置自检通过」且退出码 0；
   `./run.sh exec python3 -m marketing_qa.runtime.healthcheck` 打印
-  `healthcheck: healthy - ...` 且退出码 0。
+  `healthcheck: healthy - ...` 且退出码 0；
+  `./run.sh alert` 在状态正常时打印 `ok: 各业务线状态正常` 且退出码 0。
+
+  告警闭环（HEALTHCHECK 默认不因单线失败判整体 unhealthy，需编排层主动调用）：
+    */5 * * * * cd <项目根> && ./run.sh alert >/dev/null || 通知值班
+    ./run.sh alert --max-consecutive 2
 
 
 7. 参数速查
@@ -162,6 +173,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   退出码：0 成功；2 配置/连接错误（含 .env 读取失败、契约键覆盖、认证失败）；
           3 运行失败（带 traceback）。常驻模式的批次异常由监督循环吞掉，
           退出码 3 不适用于这条链路，结果读 .batch.<线>.status。
+          alert 模式用脚本自身口径：0 状态正常；1 存在告警；2 参数/路径错误。
 
 
 8. 常见排障
@@ -178,3 +190,6 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     按 MQ_UPLOAD_RETRY_TIMES 重试；远端 .part 残留需由远端侧保留策略处理。
   * 产物没落正式名：检查 output/ 下是否有 .part 残留（1 小时内受保护），
     以及 .batch.marketing.lock 是否被另一实例持有（补跑会拒绝执行）。
+  * 批次失败 / 疑似漏跑：`./run.sh alert` 会打印连续失败、心跳陈旧并建议补跑；
+    确认窗口日期后用 ./run.sh once <日期> --profile marketing 补跑，
+    仅回传失败时用 ./run.sh once <日期> --profile marketing --spec 4。

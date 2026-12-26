@@ -6,6 +6,7 @@ res_N 的结果键映射。文案逐字保存在 ``text/`` 下，契约与文案
 
 from __future__ import annotations
 
+from marketing_qa.contract.qa_io import RES_FIELDS
 from marketing_qa.prompts.base import PromptPackage
 from marketing_qa.prompts.registry import PromptRegistry
 
@@ -17,10 +18,13 @@ QA05_TYPE_IDS = ("401",)
 QA06_TYPE_IDS = ("301",)
 QA07_TYPE_IDS = ("302",)
 
-# qa01：30 个行为各有「结果 + 说明」两列，超出的列由 QaOutput 按 res_1..res_30 截断
+# 输出契约只有 res_1..res_30 共 30 列，每个行为占「结果 + 说明」两列，
+# 故 qa01 最多承载 15 个行为；文案当前声明 7 个违规行为，余量留给扩展。
+# 不再生成 res_31..res_60 —— 那 30 项过去会被 QaOutput.parse 静默丢弃。
+QA01_MAX_BEHAVIORS = 15
 _QA01_MIRROR_DICT = {
     key: value
-    for i in range(1, 31)
+    for i in range(1, QA01_MAX_BEHAVIORS + 1)
     for key, value in ((f"res_{i}", f"res_{2 * i - 1}"), (f"reason_{i}", f"res_{2 * i}"))
 }
 
@@ -40,6 +44,13 @@ _QA01_SLOTS = {"pending_qc_number": -1}
 _QA05_SLOTS = {"seat_text_2": -3, "user_text_2": -2, "business_definition": -1}
 _QA06_SLOTS = {"complaint_content": -1}
 
+def _validate_mirror(mirror, label) -> None:
+    """结果键映射必须落在输出列契约内，越界一律显式报错。"""
+    invalid = sorted(value for value in mirror.values() if value not in RES_FIELDS)
+    if invalid:
+        raise ValueError(f"提示词包 {label} 的结果键映射超出输出列契约: {invalid}")
+
+
 prompt_registry = PromptRegistry()
 
 for _package in (
@@ -54,6 +65,7 @@ for _package in (
     PromptPackage(QA07_TYPE_IDS, qa07.SYS_PROMPT, qa07.USER_PROMPT_TEMPLATE,
                   _QA07_MIRROR_DICT),
 ):
+    _validate_mirror(_package.mirror_dict, _package.type_ids[0])
     prompt_registry.register(_package)
     del _package
 
@@ -63,4 +75,4 @@ PACKAGE_TYPE_IDS = frozenset(
 
 __all__ = ["prompt_registry", "PACKAGE_TYPE_IDS",
            "QA01_TYPE_IDS", "QA03_TYPE_IDS", "QA05_TYPE_IDS",
-           "QA06_TYPE_IDS", "QA07_TYPE_IDS", "Template"]
+           "QA06_TYPE_IDS", "QA07_TYPE_IDS"]

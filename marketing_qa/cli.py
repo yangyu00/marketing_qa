@@ -23,22 +23,18 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .clients.sftp_client import (AUTH_TIMEOUT, BANNER_TIMEOUT, CHANNEL_TIMEOUT,
-                                  CONNECT_TIMEOUT, SftpConnectionError)
+from .clients.sftp_client import SftpConnectionError
 from .config.env import apply_env_file
 from .config.settings import ConfigurationError, Settings, resolve_profiles
 from .runtime import lock as file_lock
 from .runtime import model_quota
 from .runtime import status as batch_status
+from .runtime.budget import batch_budget, compute_batch_budget, fetch_budget
 from .runtime.logging_conf import configure_logging
 from .runtime.retention import TMP_MAX_AGE_SECONDS, cleanup, cleanup_many
 from .runtime.scheduler import SequentialTaskScheduler, schedule_at
 
 logger = logging.getLogger(__name__)
-
-FINISH_MARGIN_SECONDS = 300
-SFTP_ATTEMPT_IO_OVERHEAD = (CONNECT_TIMEOUT + BANNER_TIMEOUT
-                            + AUTH_TIMEOUT + CHANNEL_TIMEOUT)
 
 SUPERVISOR_BACKOFF_SECONDS = 1
 SUPERVISOR_MAX_BACKOFF_SECONDS = 60
@@ -50,23 +46,37 @@ _SCHEDULE_LOCKS: dict[str, asyncio.Lock] = {}
 _MODEL_SEMAPHORE: ContextVar = ContextVar("marketing_qa_global_model_semaphore", default=None)
 
 
-def compute_upload_reserve(settings: Settings) -> float:
-    return settings.upload_retry_times * (
-        settings.upload_interval_seconds + SFTP_ATTEMPT_IO_OVERHEAD)
-
-
-def compute_batch_budget(settings: Settings) -> float:
-    fetch_budget = (settings.delay_second
-                    + settings.retry_times * (settings.interval_seconds + SFTP_ATTEMPT_IO_OVERHEAD))
-    return fetch_budget + compute_upload_reserve(settings) + FINISH_MARGIN_SECONDS
-
-
 def global_model_concurrency(settings_map: dict[str, Settings]) -> int:
     return max((s.model_concurrency for s in settings_map.values()), default=1)
 
 
 def _lock_for(profile: str) -> asyncio.Lock:
     return _SCHEDULE_LOCKS.setdefault(profile, asyncio.Lock())
+
+
+async def _acquire_batch_lock(settings: Settings, *, strict: bool):
+    """批次锁唯一入口：补跑冲突时上抛，常驻调度冲突时跳过本次唤起。"""
+    fd = await asyncio.to_thread(file_lock.acquire, settings.lock_path())
+    if fd is None:
+        message = "另一实例持有批次锁，避免并发写同一份产物"
+        if strict:
+            raise file_lock.BatchLockError(f"{message}，补跑拒绝执行")
+        logger.error("[%s] %s，跳过本次调度", settings.profile, message)
+        batch_status.record_result(settings, "failure", f"{message}，跳过本次调度")
+        return None
+    if fd is file_lock.UNSUPPORTED:
+        logger.warning("[%s] 当前平台无跨进程锁，仅在进程内互斥", settings.profile)
+    return fd
+
+
+async def _run_scheduler(scheduler: SequentialTaskScheduler, config: dict) -> None:
+    """统一批次级模型会话的生命周期：生成与重分析阶段复用同一连接池。"""
+    client = config.get("MODEL_CLIENT")
+    try:
+        await scheduler.run()
+    finally:
+        if client is not None:
+            await client.aclose()
 
 
 def parse_args(argv: list | None = None) -> argparse.Namespace:
@@ -115,12 +125,15 @@ def parse_trigger_date(raw: str) -> datetime:
 def _task_pipeline(settings: Settings, trigger_time: datetime,
                    cancel_event: threading.Event | None = None,
                    fetch_deadline: datetime | None = None):
+    from marketing_qa.clients.model_client import make_model_api
     from marketing_qa.pipeline.fetch import sftp_get
     from marketing_qa.pipeline.generate import generate_qa
     from marketing_qa.pipeline.retry import retry_on_error
     from marketing_qa.pipeline.upload import sftp_put
 
     cfg = settings.transport_config(trigger_time)
+    # 整批次一个 ClientSession：阶段 2 与阶段 3 复用，由 _run_scheduler 收尾关闭
+    cfg["MODEL_CLIENT"] = make_model_api(cfg)
     if cancel_event is not None:
         cfg["CANCEL_EVENT"] = cancel_event
     if fetch_deadline is not None:
@@ -128,30 +141,26 @@ def _task_pipeline(settings: Settings, trigger_time: datetime,
     quota = _MODEL_SEMAPHORE.get()
     if quota is not None:
         cfg["BATCH_QUOTA"] = quota
-    return [
+    tasks = [
         (sftp_get, (cfg,), {}),
         (generate_qa, (cfg,), {}),
         (retry_on_error, (cfg,), {}),
         (sftp_put, (cfg,), {}),
     ]
+    return tasks, cfg
 
 
 async def run_pipeline(settings: Settings, trigger_time: datetime, spec: int = 0) -> None:
     """单次执行：与常驻同业务线共用互斥，按 spec 裁剪流水线，失败上抛。"""
     async with _lock_for(settings.profile):
-        fd = await asyncio.to_thread(file_lock.acquire, settings.lock_path())
-        if fd is None:
-            raise file_lock.BatchLockError(
-                "另一实例持有批次锁，补跑拒绝执行（避免并发写同一份产物）")
-        if fd is file_lock.UNSUPPORTED:
-            logger.warning("当前平台无跨进程锁，补跑仅在进程内互斥")
+        fd = await _acquire_batch_lock(settings, strict=True)
         try:
             scheduler = SequentialTaskScheduler()
-            tasks = _task_pipeline(settings, trigger_time)
+            tasks, cfg = _task_pipeline(settings, trigger_time)
             if spec:
                 tasks = [tasks[spec - 1]]
             scheduler.create_batch(tasks=tasks, trigger_time=trigger_time)
-            await scheduler.run()
+            await _run_scheduler(scheduler, cfg)
         finally:
             await asyncio.to_thread(file_lock.release, fd)
 
@@ -170,22 +179,22 @@ async def _heartbeat_loop(settings: Settings, cancel_event: threading.Event,
             logger.warning("[%s] 心跳刷新失败（不影响批次）: %s", settings.profile, exc)
 
 
-async def _run_batch_cycle(settings: Settings) -> None:
-    """一次常驻批次：互斥、心跳与结果状态、每批次清理、超期兜底。"""
+async def _run_batch_cycle(settings: Settings,
+                           trigger_time: datetime | None = None) -> None:
+    """一次常驻/补跑批次：互斥、心跳与结果状态、每批次清理、超期兜底。
+
+    trigger_time 由启动补跑显式传入漏掉的那个窗口；常规调度则按当天唤起时刻推导。
+    """
     lock = _lock_for(settings.profile)
     if lock.locked():
         logger.error("[%s] 上一批次尚未结束，跳过本次调度（避免批次重叠与重复回传）",
                      settings.profile)
+        batch_status.record_result(settings, "failure", "上一批次尚未结束，跳过本次调度")
         return
     async with lock:
-        fd = await asyncio.to_thread(file_lock.acquire, settings.lock_path())
+        fd = await _acquire_batch_lock(settings, strict=False)
         if fd is None:
-            logger.error("[%s] 另一实例持有批次锁，跳过本次调度（避免重复回传）",
-                         settings.profile)
             return
-        if fd is file_lock.UNSUPPORTED:
-            logger.warning("[%s] 无跨进程锁，本次调度仅由进程内 asyncio.Lock 保护",
-                           settings.profile)
         cancel_event = threading.Event()
         heartbeat_task: asyncio.Task | None = None
         timed_out = False
@@ -193,19 +202,14 @@ async def _run_batch_cycle(settings: Settings) -> None:
             batch_status.record_start(settings)
             heartbeat_task = asyncio.create_task(
                 _heartbeat_loop(settings, cancel_event, settings.status_heartbeat_seconds))
-            trigger_time = settings.trigger_time(datetime.now())
-            max_seconds = min(compute_batch_budget(settings),
-                              settings.schedule_cycle_seconds() - FINISH_MARGIN_SECONDS)
-            fetch_limit = max(0.0, max_seconds - compute_upload_reserve(settings)
-                              - FINISH_MARGIN_SECONDS)
-            fetch_deadline = datetime.now() + timedelta(seconds=fetch_limit)
+            trigger_time = trigger_time or settings.trigger_time(datetime.now())
+            max_seconds = batch_budget(settings)
+            fetch_deadline = datetime.now() + timedelta(seconds=fetch_budget(settings, max_seconds))
             scheduler = SequentialTaskScheduler()
-            scheduler.create_batch(
-                tasks=_task_pipeline(settings, trigger_time, cancel_event, fetch_deadline),
-                trigger_time=trigger_time,
-            )
+            tasks, cfg = _task_pipeline(settings, trigger_time, cancel_event, fetch_deadline)
+            scheduler.create_batch(tasks=tasks, trigger_time=trigger_time)
             try:
-                await asyncio.wait_for(scheduler.run(), timeout=max_seconds)
+                await asyncio.wait_for(_run_scheduler(scheduler, cfg), timeout=max_seconds)
             except (asyncio.TimeoutError, TimeoutError) as exc:
                 timed_out = True
                 batch_status.record_result(settings, "failure", f"批次超期: {exc}")
@@ -241,29 +245,52 @@ async def _run_batch_cycle(settings: Settings) -> None:
             await asyncio.to_thread(file_lock.release, fd)
 
 
+def _recent_due(settings: Settings, now: datetime) -> datetime:
+    """最近一次已过的唤起时刻（日线取今日/昨日，月线取本月/上月），不含未来。"""
+    if settings.update_day_of_month is None:
+        due = datetime(now.year, now.month, now.day,
+                       settings.update_hour, settings.update_minute, settings.update_second)
+        return due - timedelta(days=1) if now < due else due
+
+    def month_due(year: int, month: int) -> datetime:
+        _, last_day = calendar.monthrange(year, month)
+        return datetime(year, month, min(settings.update_day_of_month, last_day),
+                        settings.update_hour, settings.update_minute, settings.update_second)
+
+    due = month_due(now.year, now.month)
+    if now < due:
+        year = now.year - 1 if now.month == 1 else now.year
+        month = 12 if now.month == 1 else now.month - 1
+        due = month_due(year, month)
+    return due
+
+
 async def _catch_up_if_missed(settings: Settings, now: datetime | None = None,
                               attempted: set[str] | None = None) -> None:
-    """月度业务线：本窗口已过触发时刻但本月产物缺失时，启动时立即补跑一次。"""
-    if settings.update_day_of_month is None or not settings.catch_up_on_start:
+    """启动补跑：最近一次窗口已过触发时刻且产物缺失时，立即补跑一次。
+
+    日 / 月调度通用；不引入 last_run 状态机，仅用进程内 guard 保证每条业务线
+    最多补一次。批次失败但主产物已落正式名（如回传阶段失败）不在这里重做，
+    由告警脚本暴露，再用 ``--once --spec 4`` 定点重传。
+    """
+    if not settings.catch_up_on_start:
         return
     guard = _CATCH_UP_ATTEMPTED if attempted is None else attempted
     if settings.profile in guard:
         return
     now = now or datetime.now()
-    _, last_day = calendar.monthrange(now.year, now.month)
-    due = datetime(now.year, now.month, min(settings.update_day_of_month, last_day),
-                   settings.update_hour, settings.update_minute, settings.update_second)
-    due += timedelta(seconds=settings.delay_second)
-    if now < due or (now - due).total_seconds() > CATCH_UP_MAX_LATE_SECONDS:
+    due = _recent_due(settings, now)
+    trigger = due + timedelta(seconds=settings.delay_second)
+    if now < trigger or (now - trigger).total_seconds() > CATCH_UP_MAX_LATE_SECONDS:
         return
-    expected = settings.output_path(settings.trigger_time(now))
+    expected = settings.output_path(trigger)
     if expected.exists() and expected.stat().st_size > 0:
         return
     logger.warning(
-        "[%s] 本窗口触发时刻 %s 已过且产物 %s 缺失，启动时立即补跑一次",
-        settings.profile, due.strftime("%Y-%m-%d %H:%M:%S"), expected.name)
+        "[%s] 最近窗口触发时刻 %s 已过且产物 %s 缺失，启动时立即补跑一次",
+        settings.profile, trigger.strftime("%Y-%m-%d %H:%M:%S"), expected.name)
     guard.add(settings.profile)
-    await _run_batch_cycle(settings)
+    await _run_batch_cycle(settings, trigger_time=trigger)
 
 
 async def run_scheduled(settings: Settings) -> None:

@@ -98,7 +98,7 @@ class Settings:
     # 模型侧并发上限：与分块行数解耦
     model_concurrency: int = PLATFORM_SETTING_DEFAULTS["model_concurrency"]
 
-    # 月度业务线启动时检测「本窗口已过触发时刻但产物缺失」并立即补跑一次
+    # 启动时检测「最近窗口已过触发时刻但产物缺失」并立即补跑一次（日/月线通用）
     catch_up_on_start: bool = PLATFORM_SETTING_DEFAULTS["catch_up_on_start"]
 
     # 保留期清理
@@ -247,9 +247,9 @@ class Settings:
         """
         e = env if env is not None else os.environ
         reject_contract_overrides(e)
-        profile_name = ((profile or "").strip()
-                        or (e.get("MQ_PROFILE", "") or "").strip()
-                        or _SETTINGS_DEFAULTS["profile"])
+        # 业务线由 resolve_profiles() 决定并显式下传，不设单数 MQ_PROFILE 回落，
+        # 避免与复数的 MQ_PROFILES 启用集合产生两套口径。
+        profile_name = (profile or "").strip() or _SETTINGS_DEFAULTS["profile"]
         try:
             profile_obj = get_profile(profile_name)
         except ValueError as exc:
@@ -290,7 +290,7 @@ class Settings:
         """strict=False 用于 --cleanup-only / --check；凭据缺失时不会静默启动。"""
         if self.profile not in PROFILE_NAMES:
             raise ConfigurationError(
-                f"未知业务线 MQ_PROFILE={self.profile!r}，可选：{', '.join(PROFILE_NAMES)}")
+                f"未知业务线 {self.profile!r}，可选：{', '.join(PROFILE_NAMES)}")
         if strict:
             required = {
                 "MQ_SFTP_HOST": self.sftp.host,
@@ -364,7 +364,6 @@ class _EnvSpec:
 
 
 _SETTINGS_FIELDS = (
-    _EnvSpec("profile", "MQ_PROFILE"),
     _EnvSpec("input_suffix", "MQ_INPUT_SUFFIX"),
     _EnvSpec("output_suffix", "MQ_OUTPUT_SUFFIX"),
     _EnvSpec("update_hour", "MQ_UPDATE_HOUR", "int"),

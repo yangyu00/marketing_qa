@@ -1,0 +1,190 @@
+"""本轮整改的回归守卫：预算约束、启动补跑、会话复用、告警同源与契约清理。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import scripts.alert_status as alert_status
+from marketing_qa import cli
+from marketing_qa.config.settings import Settings
+from marketing_qa.runtime import budget, healthcheck
+from marketing_qa.runtime import status as batch_status
+from marketing_qa.runtime.scheduler import SequentialTaskScheduler
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _settings(root: Path, **extra) -> Settings:
+    (root / "inbox").mkdir(exist_ok=True)
+    (root / "output").mkdir(exist_ok=True)
+    env = {"MQ_LOCAL_INPUT_DIR": str(root / "inbox"),
+           "MQ_LOCAL_OUTPUT_DIR": str(root / "output")}
+    env.update({k: str(v) for k, v in extra.items()})
+    return Settings.from_env(env)
+
+
+class BudgetTest(unittest.TestCase):
+    def test_batch_budget_never_exceeds_cycle(self):
+        s = Settings.default()
+        self.assertGreater(budget.compute_batch_budget(s), s.schedule_cycle_seconds())
+        self.assertLessEqual(budget.batch_budget(s),
+                             s.schedule_cycle_seconds() - budget.FINISH_MARGIN_SECONDS)
+
+    def test_fetch_window_leaves_room_for_other_stages(self):
+        s = Settings.default()
+        cap = budget.batch_budget(s)
+        fetch = budget.fetch_budget(s, cap)
+        self.assertLessEqual(fetch, cap * budget.FETCH_WINDOW_RATIO)
+        # 取数之外仍要留足阶段 2~4、回传预留与收尾余量
+        self.assertGreater(cap - fetch, budget.compute_upload_reserve(s)
+                           + budget.FINISH_MARGIN_SECONDS)
+        self.assertLess(fetch, 8 * 3600 + 600)
+
+    def test_monthly_cycle_is_also_bounded(self):
+        import dataclasses
+        s = dataclasses.replace(Settings.default(), update_day_of_month=15)
+        self.assertLessEqual(budget.batch_budget(s), s.schedule_cycle_seconds())
+        self.assertLessEqual(budget.fetch_budget(s, budget.batch_budget(s)),
+                             s.schedule_cycle_seconds() / 3)
+
+
+class CatchUpTest(unittest.TestCase):
+    def test_recent_due_daily_and_monthly(self):
+        s = Settings.default()
+        now = datetime(2026, 12, 26, 0, 30)  # 尚未到今日 01:05
+        self.assertEqual(cli._recent_due(s, now), datetime(2026, 12, 25, 1, 5))
+        now = datetime(2026, 12, 26, 2, 0)
+        self.assertEqual(cli._recent_due(s, now), datetime(2026, 12, 26, 1, 5))
+        import dataclasses
+        monthly = dataclasses.replace(s, update_day_of_month=15)
+        self.assertEqual(cli._recent_due(monthly, datetime(2026, 12, 26, 2, 0)),
+                         datetime(2026, 12, 15, 1, 5))
+        self.assertEqual(cli._recent_due(monthly, datetime(2026, 12, 1, 2, 0)),
+                         datetime(2026, 11, 15, 1, 5))
+
+    def test_daily_missed_window_triggers_catch_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = _settings(Path(tmp))
+            now = datetime(2026, 12, 26, 2, 0)
+            calls = []
+
+            async def fake_cycle(settings, trigger_time=None):
+                calls.append(trigger_time)
+
+            with patch.object(cli, "_run_batch_cycle", fake_cycle):
+                asyncio.run(cli._catch_up_if_missed(s, now=now, attempted=set()))
+            self.assertEqual(calls, [datetime(2026, 12, 26, 1, 10)])
+
+    def test_existing_output_skips_catch_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = _settings(Path(tmp))
+            now = datetime(2026, 12, 26, 2, 0)
+            s.output_path(now).write_text("done", encoding="utf-8")
+            calls = []
+
+            async def fake_cycle(settings, trigger_time=None):
+                calls.append(trigger_time)
+
+            with patch.object(cli, "_run_batch_cycle", fake_cycle):
+                asyncio.run(cli._catch_up_if_missed(s, now=now, attempted=set()))
+            self.assertEqual(calls, [])
+
+    def test_guard_allows_only_one_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = _settings(Path(tmp))
+            now = datetime(2026, 12, 26, 2, 0)
+            guard: set[str] = set()
+            calls = []
+
+            async def fake_cycle(settings, trigger_time=None):
+                calls.append(trigger_time)
+
+            with patch.object(cli, "_run_batch_cycle", fake_cycle):
+                asyncio.run(cli._catch_up_if_missed(s, now=now, attempted=guard))
+                asyncio.run(cli._catch_up_if_missed(s, now=now, attempted=guard))
+            self.assertEqual(len(calls), 1)
+
+
+class SessionReuseTest(unittest.TestCase):
+    def test_pipeline_injects_single_client(self):
+        s = Settings.default()
+        tasks, cfg = cli._task_pipeline(s, datetime(2026, 12, 24))
+        self.assertEqual(len(tasks), 4)
+        self.assertIs(cfg["MODEL_CLIENT"], cfg["MODEL_CLIENT"])
+        for _, args, _ in tasks:
+            self.assertIs(args[0], cfg)
+
+    def test_scheduler_closes_batch_client(self):
+        closed = []
+
+        class FakeClient:
+            async def aclose(self):
+                closed.append(True)
+
+        class FakeScheduler(SequentialTaskScheduler):
+            async def run(self):
+                return None
+
+        client = FakeClient()
+        asyncio.run(cli._run_scheduler(FakeScheduler(), {"MODEL_CLIENT": client}))
+        self.assertEqual(closed, [True])
+
+
+class AlertParityTest(unittest.TestCase):
+    def test_healthcheck_and_alert_share_judgement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "output").mkdir()
+            now = datetime(2026, 12, 26, 12, 0, 0)
+            path = root / "output" / ".batch.marketing.status"
+            path.write_text(json.dumps({
+                "heartbeat_at": now.isoformat(timespec="seconds"),
+                "stale_seconds": 300, "consecutive_failures": 2,
+                "last_error": "boom"}), encoding="utf-8")
+            alerts = batch_status.status_alerts(root, now, consecutive_threshold=1)
+            self.assertTrue(any("连续失败" in a for a in alerts))
+
+            with patch.object(healthcheck, "_PROC_CMDLINE", root / "none"):
+                ok, reason = healthcheck.check(
+                    root=root, now=now + timedelta(seconds=600))
+            self.assertFalse(ok)
+            self.assertIn("陈旧", reason)
+
+    def test_alert_reports_missing_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(alert_status.evaluate(Path(tmp)))
+
+    def test_alert_advises_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "output").mkdir()
+            now = datetime(2026, 12, 26, 12, 0, 0)
+            (root / "output" / ".batch.marketing.status").write_text(json.dumps({
+                "heartbeat_at": now.isoformat(timespec="seconds"),
+                "stale_seconds": 3600, "consecutive_failures": 1,
+                "last_error": "boom"}), encoding="utf-8")
+            self.assertTrue(any("补跑" in a for a in
+                                alert_status.evaluate(root, now=now)))
+
+
+class ContractCleanupTest(unittest.TestCase):
+    def test_singular_profile_key_is_ignored(self):
+        s = Settings.from_env({"MQ_PROFILE": "nope"})
+        self.assertEqual(s.profile, "marketing")
+
+    def test_qa01_mirror_has_no_silent_drops(self):
+        from marketing_qa.contract.qa_io import RES_FIELDS
+        from marketing_qa.profiles.marketing import packages
+        values = set(packages.prompt_registry.get("101").mirror_dict.values())
+        self.assertEqual(len(values), 30)
+        self.assertTrue(values.issubset(set(RES_FIELDS)))
+
+
+if __name__ == "__main__":
+    unittest.main()

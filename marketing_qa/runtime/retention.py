@@ -49,49 +49,22 @@ def _belongs_to_profile(name: str, settings) -> bool:
 def cleanup(settings, now: datetime | None = None,
             tmp_max_age_seconds: float = TMP_MAX_AGE_SECONDS,
             tmp_scope: str = "all") -> dict:
-    """执行一次本地清理，返回 removed / candidates / dry_run。"""
-    if tmp_scope not in ("all", "profile"):
-        raise ValueError(f"未知残留作用域: {tmp_scope!r}")
-    now = now or datetime.now()
-    cutoff = (now - timedelta(days=settings.retention_days)).strftime("%Y%m%d")
-    directories = [settings.local_input_dir, settings.local_output_dir]
-    patterns = _patterns(settings)
+    """执行一次本地清理，返回 removed / candidates / dry_run。
 
-    candidates: list[Path] = []
-    for directory in directories:
-        if not directory.is_dir():
-            continue
-        for path in directory.iterdir():
-            if not path.is_file():
-                continue
-            if path.name.endswith(TMP_SUFFIXES):
-                if tmp_scope == "profile" and not _belongs_to_profile(path.name, settings):
-                    continue
-                age = now.timestamp() - path.stat().st_mtime
-                if tmp_max_age_seconds > 0 and age < tmp_max_age_seconds:
-                    continue
-                candidates.append(path)
-            elif _is_expired(path.name, patterns, cutoff):
-                candidates.append(path)
-
-    if settings.retention_dry_run:
-        logger.info("保留期清理（dry-run）：%d 个候选文件，截止日期 %s", len(candidates), cutoff)
-        return {"removed": [], "candidates": [str(p) for p in candidates], "dry_run": True}
-
-    removed: list[str] = []
-    for path in candidates:
-        try:
-            path.unlink()
-            removed.append(str(path))
-        except OSError as exc:
-            logger.warning("清理失败 %s: %s", path, exc)
-    logger.info("保留期清理完成：删除 %d 个文件，截止日期 %s", len(removed), cutoff)
-    return {"removed": removed, "candidates": [str(p) for p in candidates], "dry_run": False}
+    委托 cleanup_many([settings])，扫描与删除只有一份实现；常驻每批次收尾用
+    tmp_scope="profile" 把残留限定在本业务线命名契约内。
+    """
+    return cleanup_many([settings], now=now,
+                        tmp_max_age_seconds=tmp_max_age_seconds,
+                        tmp_scope=tmp_scope)
 
 
 def cleanup_many(settings_list, now: datetime | None = None,
-                 tmp_max_age_seconds: float = TMP_MAX_AGE_SECONDS) -> dict:
-    """一次扫描覆盖多套业务线命名契约，供启动前 / --cleanup-only 使用。"""
+                 tmp_max_age_seconds: float = TMP_MAX_AGE_SECONDS,
+                 tmp_scope: str = "all") -> dict:
+    """一次扫描覆盖多套业务线命名契约，供启动前 / --cleanup-only / 单线清理使用。"""
+    if tmp_scope not in ("all", "profile"):
+        raise ValueError(f"未知残留作用域: {tmp_scope!r}")
     settings_list = list(settings_list)
     if not settings_list:
         return {"removed": [], "candidates": [], "dry_run": False}
@@ -119,6 +92,9 @@ def cleanup_many(settings_list, now: datetime | None = None,
             if not path.is_file():
                 continue
             if path.name.endswith(TMP_SUFFIXES):
+                if tmp_scope == "profile" and not any(
+                        _belongs_to_profile(path.name, s) for s in owners.values()):
+                    continue
                 age = now.timestamp() - path.stat().st_mtime
                 if tmp_max_age_seconds > 0 and age < tmp_max_age_seconds:
                     continue

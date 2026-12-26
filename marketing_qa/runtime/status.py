@@ -116,3 +116,71 @@ def record_result(settings, result: str, error: BaseException | str | None = Non
         fields["last_error"] = str(error)[:500] if error else None
     fields["consecutive_failures"] = consecutive
     write_status(settings, **fields)
+
+
+# ---- 编排侧共用口径：目录解析与告警判定只在此定义一次 ----
+_PATH_ENV_KEYS = ("MQ_PROFILES", "MQ_LOCAL_INPUT_DIR", "MQ_LOCAL_OUTPUT_DIR")
+
+
+def configured_status_dirs(root: Path | None = None) -> list[Path]:
+    """状态目录唯一解析点，供 HEALTHCHECK 与 scripts/alert_status.py 共用。
+
+    显式 root 时按 ``<root>/output`` 判定；否则合并 .env 与进程环境中的路径键后，
+    逐业务线构造 Settings 取 local_output_dir，避免另猜一份路径。
+    """
+    if root is not None:
+        return [Path(root) / "output"]
+    from marketing_qa.config.env import env_file_path, parse_env_file
+    from marketing_qa.config.settings import Settings, resolve_profiles
+
+    env = {key: value for key, value in parse_env_file(env_file_path()).items()
+           if key in _PATH_ENV_KEYS}
+    env.update({key: value for key, value in os.environ.items()
+                if key in _PATH_ENV_KEYS})
+    return list(dict.fromkeys(
+        Settings.from_env(env, profile=name).local_output_dir
+        for name in resolve_profiles(env)))
+
+
+def collect_statuses(root: Path | None = None) -> list[Path]:
+    return sorted(path for directory in configured_status_dirs(root)
+                  for path in directory.glob(status_glob()))
+
+
+def status_alerts(root: Path | None = None, now: datetime | None = None,
+                  consecutive_threshold: int | None = None) -> list[str]:
+    """统一的心跳陈旧 / 连续失败判定；空列表表示全部业务线正常。
+
+    consecutive_threshold 为 None 时只判心跳（HEALTHCHECK 默认关闭连续失败阈值），
+    设为 N 时连续失败达到 N 次即告警，并附带补跑建议。
+    """
+    now = now or datetime.now()
+    alerts: list[str] = []
+    for path in collect_statuses(root):
+        name = path.name
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            alerts.append(f"状态文件 {name} 无法解析: {exc}")
+            continue
+        raw = data.get("heartbeat_at")
+        if not raw:
+            alerts.append(f"{name} 缺少 heartbeat_at")
+            continue
+        try:
+            heartbeat = datetime.fromisoformat(raw)
+        except (TypeError, ValueError):
+            alerts.append(f"{name} 的 heartbeat_at 非法: {raw!r}")
+            continue
+        stale = float(data.get("stale_seconds", DEFAULT_STALE_SECONDS))
+        age = (now - heartbeat).total_seconds()
+        if age > stale:
+            alerts.append(f"{name} 心跳已陈旧 {age:.0f}s > {stale:.0f}s"
+                          f"（phase={data.get('phase')}）")
+        if consecutive_threshold:
+            failures = int(data.get("consecutive_failures", 0) or 0)
+            if failures >= consecutive_threshold:
+                alerts.append(
+                    f"{name} 连续失败 {failures} 次: {data.get('last_error')}"
+                    "（建议 --once --profile <业务线> 补跑）")
+    return alerts
