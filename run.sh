@@ -21,11 +21,23 @@ DOCKER_LOG_MAX_FILE="${DOCKER_LOG_MAX_FILE:-3}"
 RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 PULL_POLICY="${PULL_POLICY:-never}"   # 只用本地已 load 的引用，不回源 registry
 STARTUP_CHECK_SECONDS="${STARTUP_CHECK_SECONDS:-3}"
-# 镜像 tag 不绑定源码版本，归档日志固定带上源码 commit 以便排障/回滚
-SOURCE_REVISION="${SOURCE_REVISION:-$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
+STOP_TIMEOUT="${STOP_TIMEOUT:-30}"        # docker stop 等待应用优雅收尾的秒数
+# 源码版本回落链：显式 SOURCE_REVISION > git > REVISION 文件 > unknown
+# codeload/自包含归档不含 .git，REVISION 由发布流程写入，避免归档头出现 commit=unknown
+if [[ -z "${SOURCE_REVISION:-}" ]]; then
+    SOURCE_REVISION="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || true)"
+    if [[ -z "$SOURCE_REVISION" && -f "$PROJECT_ROOT/REVISION" ]]; then
+        SOURCE_REVISION="$(head -c 200 "$PROJECT_ROOT/REVISION" | tr -d '\r\n')"
+    fi
+    SOURCE_REVISION="${SOURCE_REVISION:-unknown}"
+fi
 
 if ! [[ "$STARTUP_CHECK_SECONDS" =~ ^[0-9]+$ ]]; then
     echo "错误: STARTUP_CHECK_SECONDS 只能是非负整数，当前值 '$STARTUP_CHECK_SECONDS'" >&2
+    exit 2
+fi
+if ! [[ "$STOP_TIMEOUT" =~ ^[0-9]+$ ]]; then
+    echo "错误: STOP_TIMEOUT 只能是非负整数，当前值 '$STOP_TIMEOUT'" >&2
     exit 2
 fi
 if [[ -n "${DETACH:-}" ]]; then DETACH_EXPLICIT=1; else DETACH_EXPLICIT=0; fi
@@ -108,7 +120,7 @@ usage() {
   test                python3 -m unittest discover -s tests -v 离线回归（独立容器）
   shell               进入 /bin/sh（独立容器；仅标准 Dockerfile 镜像有 shell）
   logs                跟踪常驻容器日志（docker logs -f，不停容器）
-  stop                归档日志后停止并删除常驻容器（释放容器名）
+  stop（或 rm）       先 SIGTERM 优雅停止，再归档日志并删除常驻容器（释放容器名）
   help                显示本帮助
 
 全局选项:
@@ -126,6 +138,7 @@ usage() {
   SECCOMP_OPT=unconfined        seccomp 设置，0 关闭 / 其它值换自定义 profile
   TZ=Asia/Shanghai              注入 -e TZ（调度与文件名日期按本地时间）
   STARTUP_CHECK_SECONDS=3       后台启动后的秒退检测等待秒数，0 = 关闭
+  STOP_TIMEOUT=30               stop 时 docker stop 等待优雅收尾的秒数
   MQ_RUN_LOG=...                日志归档路径，默认 <项目根>/output/run.log（挂载卷内）
   RUN_LOG_MAX_BYTES=20971520    归档日志上限，超过后只保留最近一半
   RESTART_POLICY=unless-stopped 长驻容器退出后的重启策略（no = 关闭）
@@ -134,7 +147,7 @@ usage() {
   DOCKER_LOG_MAX_FILE=3         容器日志保留份数
   MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD=0   HEALTHCHECK 连续失败阈值（0=默认关闭）
   MARKETING_QA_ENV_FILE=...            自定义 .env 路径（注入 -e，CLI 与 HEALTHCHECK 同源）
-  SOURCE_REVISION=...                  覆盖归档日志里的源码 commit（默认 git rev-parse --short HEAD）
+  SOURCE_REVISION=...                  覆盖归档日志里的源码版本（默认 git > REVISION 文件 > unknown）
 
 .env 凭据: MQ_* 由应用 config/env.py 读取；镜像内不含任何凭据值。
   自定义 .env 路径请用 MARKETING_QA_ENV_FILE 指定（run.sh 注入 -e 供 HEALTHCHECK 读到）；
@@ -199,6 +212,12 @@ case "$MODE" in
         ;;
     stop|rm)
         if docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+            state="$(docker inspect -f '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null || echo unknown)"
+            if [[ "$state" == "running" ]]; then
+                echo "发送 SIGTERM 并等待至多 ${STOP_TIMEOUT}s（应用侧优雅取消与批次收尾）"
+                docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME" || \
+                    echo "警告: 优雅停止未完成，后续将强制清理容器" >&2
+            fi
             archive_logs
             docker rm -f "$CONTAINER_NAME"
             echo "已停止并删除容器 $CONTAINER_NAME；日志归档: $LOG_FILE"

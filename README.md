@@ -19,7 +19,7 @@
 | 业务线 | `profiles/marketing/` 持有提示词文案、38 列契约与差异补丁；注册表 `_PROFILE_BUILDERS` 保留扩展位，`config/settings.py` 从 `profiles` 取业务线注册表与差异补丁，`profiles` 不反向依赖 `config` |
 | 配置 | dataclass 字段默认值直接引用 `config/defaults.py` 的 `PLATFORM_SETTING_DEFAULTS` 单源；业务差异由 `SETTING_DEFAULTS` 补丁给出；命名/调度等契约键不可被同名环境变量覆盖；无全局单例，实例由 `cli` 显式下传 |
 | 项目根 | `config/settings.py::_resolve_project_root()` 唯一解析点：`MQ_PROJECT_ROOT` > 含 `pyproject.toml` 的包根 > cwd；`--check` 会校验该根下确实存在项目布局，从外部目录启动不再静默偏移到别的 `.env` / `output` |
-| 依赖 | `requirements.txt` 为唯一事实源，精确锁定 `aiohttp==3.13.5` / `paramiko==3.5.1`；TSV 读取只用标准库，`pyproject.toml` 动态读取依赖与版本；镜像装依赖 + 一份 `marketing_qa/` 包副本（保证脱卷时 HEALTHCHECK 仍可运行），不含脚本/文档/样例/测试，运行期 `-v <项目根>:/app` 挂卷覆盖 `/app`，改代码无需重建镜像 |
+| 依赖 | `requirements.txt` 为运行时依赖唯一事实源，精确锁定 `aiohttp==3.13.5` / `paramiko==3.5.1`；`pyproject.toml` 动态读取依赖与版本，并用 `[project.optional-dependencies].dev` 单独声明静态检查工具（`pip install -e '.[dev]'`）；TSV 读取只用标准库；镜像装依赖 + 一份 `marketing_qa/` 包副本（保证脱卷时 HEALTHCHECK 仍可运行），不含脚本/文档/样例/测试，运行期 `-v <项目根>:/app` 挂卷覆盖 `/app`，改代码无需重建镜像 |
 | 数据契约 | `contract/` 只管空值口径、宽松 JSON 解析、质检输入输出基类与定长字段 TSV 读取；列数与结果列由 `profiles/marketing/columns.py` 及 `contract/qa_io.py` 声明 |
 | 提示词 | 平台 `prompts/` 只留 `PromptPackage` / `PromptRegistry` 抽象；五套 `qa01/qa03/qa05/qa06/qa07` 文案冻结在 `profiles/marketing/text/`，注册与映射在 `packages.py` 静态完成 |
 | 原子性 | 输入 / 主产物 / ERROR / SKIP / ERROR_BAK 均用带 PID 的 `.part` 原子写，远端回传用带 PID + 序号的 `.part + rename`，任何未完成 rename 的路径都在 finally 清理；`QaOutput.__str__` 统一转义结果列中的 Tab / 换行 / 回车，保证输出恒为 38 列；并发实例不互覆盖 |
@@ -28,7 +28,7 @@
 | 批次执行口径 | `runtime/batch.py` 是常驻与 `--once` 的唯一批次入口：锁 → 取消事件 / 批次预算 / 取数截止时间 → 心跳与状态分片 → 顺序调度 → 会话关闭 → 收尾清理 → 释放锁；补跑用独立状态分片 `.batch.<线>.once.status`，收尾移除 |
 | 批次预算 | `runtime/budget.py` 纯函数单源：批次上限压在调度周期的 `MAX_CYCLE_RATIO`（2/3）内，取数窗口最多占上限 `FETCH_WINDOW_RATIO`（1/3），并单独为生成 / 重分析、回传与收尾预留时间，给下一轮唤起留出确定空隙 |
 | 磁盘有界 | 启动前 / `--cleanup-only` 由 `retention.cleanup_many()` 一次扫描覆盖全部命名契约（含 `_ERROR` / `_SKIP` / `_ERROR_BAK`），常驻每次批次结束后由 `cleanup()` 按线隔离执行；活跃 `.part/.tmp` 有 1 小时保护 |
-| 日志与退出码 | `runtime/logging_conf.py` 唯一格式定义处；0 成功、2 配置/连接错（沿 `BatchFailedError.cause` / `__cause__` 链判定）、3 运行失败（带 traceback）；常驻批次失败不退出进程，另由 `.batch.<线>.status` 暴露 |
+| 日志与退出码 | `runtime/logging_conf.py` 唯一格式定义处；0 成功、2 配置/连接错（沿 `BatchFailedError.cause` / `__cause__` 链判定）、3 运行失败（带 traceback）；常驻批次失败不退出进程，另由 `.batch.<线>.status` 暴露；SIGTERM/SIGINT 由 `cli._run_with_graceful_shutdown` 转成主任务取消，批次 finally 完成取消事件 / 心跳 / 清理 / 锁释放后才退出，状态写 failure 而非停在 running |
 | 回传重试 | `pipeline/upload.py` 与取数侧对称：认证/信道类快速失败，连接暂不可用与传输中断按 `MQ_UPLOAD_RETRY_TIMES` / `MQ_UPLOAD_INTERVAL_SECONDS` 重试；put 失败清理远端 `.part` |
 | 故障保护 | ERROR 明细由 `pipeline/retry.py` 按 `MQ_RETRY_ROUNDS` 有限轮重分析；收尾时若空结果占比仍超过 `MQ_MAX_EMPTY_QA_RATIO` 才判批次失败、不回传，主产物与 ERROR 明细保留，可用 `--spec 3` 继续重分析或 `--spec 4` 定点重传 |
 | 启动补跑 | 日 / 月调度通用：启动时检测「最近窗口已过触发时刻且产物缺失」立即补跑一次，用漏掉窗口的触发时刻而非「今天」（`MQ_CATCH_UP_ON_START` 可关），进程内每线最多一次，不引入 last_run 状态机 |
@@ -86,7 +86,7 @@ ERROR 明细，由重分析收尾守卫按空结果比例判定是否属于模�
 |---|---|---|
 | 1 | `pipeline/fetch.py::sftp_get` | 等待触发时间后，按 `MQ_INTERVAL_SECONDS` 间隔、`MQ_RETRY_TIMES` 次重试原子拉取远端输入；耗尽即抛 `SftpFetchError` |
 | 2 | `pipeline/generate.py::generate_qa` | 分块读取、构造提示词、批次级复用模型会话并发调用、解析并原子写出主产物 / ERROR / SKIP；不提前拦截空结果比例，保证 ERROR 明细完整落盘 |
-| 3 | `pipeline/retry.py::retry_on_error` | 对 ERROR 明细做有限轮重分析，成功行原子追加主产物、剩余行原子写回 ERROR；收尾执行空结果占比守卫决定是否可回传 |
+| 3 | `pipeline/retry.py::retry_on_error` | 对 ERROR 明细做有限轮重分析，成功行原子追加主产物、剩余行原子写回 ERROR；无找回行的轮次不重写任何正式文件，避免主产物全量复制；收尾执行空结果占比守卫决定是否可回传 |
 | 4 | `pipeline/upload.py::sftp_put` | 校验结果文件存在且非空后原子回传；失败即抛 `SftpUploadError` |
 
 `--spec` 可只跑其中一步（1~4）。常驻模式下 `schedule_at` 每天在调度时刻唤起批次创建，
@@ -107,7 +107,9 @@ ERROR 明细，由重分析收尾守卫按空结果比例判定是否属于模�
 
 ```
 .
-├── pyproject.toml / requirements.txt # 依赖唯一事实源（精确锁定）；版本读 __version__
+├── pyproject.toml / requirements.txt # 运行时依赖唯一事实源（精确锁定）；版本读 __version__；dev 组另含 ruff
+├── REVISION                        # 无 .git 交付包的源码版本（归档日志头回落点）
+├── .github/workflows/ci.yml        # 最小 CI：离线回归 + ruff + 配置自检
 ├── .env                            # 本交付包附带的实配
 ├── .env.example                    # 唯一部署模板（占位值）
 ├── .env.full.example               # 全量可覆盖项参考清单（契约键一律注释化）
@@ -271,9 +273,10 @@ SFTP 连接超时（连接 / banner / 认证 30s、信道 60s）是 `clients/sft
 | 配置开关拼错静默生效 | `_read_env` 的 bool 键按白名单解析，非法值直接抛 `ConfigurationError`（退出码 2），不再静默变成 False 后真删文件或关掉启动补跑 |
 | 等待配额无上限 / token 打开失败被当成请求失败 | `ModelQuotaTimeoutError` 按「模型超时 × 最大重试次数」给 `acquire` 设上限；`os.open` 异常单独记录并跳过该 token，不再混入客户端通用重试分支 |
 | 本地 `.part` 被超时残留线程与新一轮重试同时写 | `atomic_io.part_path()` 带 PID + 递增序号，与远端回传侧同口径；`tests/test_hardening.py` 守卫唯一性 |
-| 版本与运行代码对不上 | 镜像只装 `marketing_qa/` 包副本，运行代码始终由挂卷项目根提供；`run.sh` 归档日志头写入镜像引用与 `SOURCE_REVISION`（默认 `git rev-parse --short HEAD`），一次性模式用 `--no-healthcheck` 关闭镜像级健康检查 |
+| 版本与运行代码对不上 | 镜像只装 `marketing_qa/` 包副本，运行代码始终由挂卷项目根提供；`run.sh` 归档日志头写入镜像引用与 `SOURCE_REVISION`，回落链为「显式环境变量 > `git rev-parse` > 项目根 `REVISION` 文件 > unknown」，无 `.git` 的 codeload/自包含归档由 `REVISION`（与 `__version__` 同源）兜底；一次性模式用 `--no-healthcheck` 关闭镜像级健康检查 |
+| 进程被外部杀掉留下半成品 | `run.sh stop` 先 `docker stop -t STOP_TIMEOUT` 发 SIGTERM，取消沿监督循环传到批次 finally：取消事件、收尾清理、`cancel_grace_seconds`、锁释放均执行完再归档日志与删容器；不要用 `docker kill` 绕过 |
 | 磁盘无界 | 启动前 / `--cleanup-only` 由 `cleanup_many` 一次扫描，常驻每批次按线清理；活跃 `.part/.tmp` 统一 1 小时保护；`run.log` 与容器 json-file 日志各自轮转 |
-| 改动没人兜底 | `tests/` 全离线 unittest 回归（122 项，含 `tests/test_doc_consistency.py` 的文档一致性守卫）与 `--check` 自检 |
+| 改动没人兜底 | `tests/` 全离线 unittest 回归（含 `tests/test_doc_consistency.py` 的文档/模式清单/忽略规则一致性守卫）、`--check` 自检，以及 `.github/workflows/ci.yml` 的最小 CI（回归 + `python -m ruff check .` + 配置自检） |
 
 回传阶段失败（主产物已落正式名）**不在**启动补跑范围内：由告警暴露后用
 `python3 -m marketing_qa --once <日期> --profile marketing --spec 4` 定点重传，

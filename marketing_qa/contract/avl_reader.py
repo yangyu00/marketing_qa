@@ -58,17 +58,14 @@ def read_fixed_field_tsv(file_path, num_fields: int = 38, sep: str = "\t",
                 yield buffer
                 buffer = []
 
-        if buffer:
-            yield buffer
-            buffer = []
-
-        # 收尾：把最后一条待定记录按 num_fields 切出
+        # 收尾：把最后一条待定记录按 num_fields 切出，与未满一块的 buffer 合并后
+        # 一次 yield，避免尾部多切一块、多触发一次模型批次调用。
         if current_row_parts and len(current_row_parts) >= num_fields:
             while len(current_row_parts) >= num_fields:
                 buffer.append(current_row_parts[:num_fields])
                 current_row_parts = current_row_parts[num_fields:]
-            if buffer:
-                yield buffer
+        if buffer:
+            yield buffer
         if current_row_parts:
             logger.warning("文件末尾有 %d 个不完整字段被丢弃: %s",
                            len(current_row_parts), file_path)

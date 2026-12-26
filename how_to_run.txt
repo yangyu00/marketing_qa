@@ -63,7 +63,8 @@ marketing_qa 容器运行说明（run.sh 使用手册）
       DETACH, SECCOMP_OPT, TZ, STARTUP_CHECK_SECONDS,
       MQ_RUN_LOG, RUN_LOG_MAX_BYTES, RESTART_POLICY,
       DOCKER_LOG_LIMIT, DOCKER_LOG_MAX_SIZE, DOCKER_LOG_MAX_FILE,
-      MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD, MARKETING_QA_ENV_FILE, PULL_POLICY, SOURCE_REVISION
+      MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD, MARKETING_QA_ENV_FILE, PULL_POLICY,
+      SOURCE_REVISION, STOP_TIMEOUT
       全局选项 --seccomp <值> 与 SECCOMP_OPT 等价。
   * 未设置或留空时由 run.sh 的变量赋值行回落默认值（见 usage() 与第 7 节参数速查）；
     DETACH 只允许 0/1、STARTUP_CHECK_SECONDS 只允许非负整数，越界以退出码 2 退出。
@@ -87,7 +88,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     test            python3 -m unittest discover -s tests -v 离线回归
     shell           进入 /bin/sh
     logs            跟踪常驻容器日志（docker logs -f，不停容器）
-    stop（或 rm）   归档日志后停止并删除常驻容器（释放容器名）
+    stop（或 rm）   先 SIGTERM 优雅停止（STOP_TIMEOUT），再归档日志并删除容器
     help            显示 usage()
 
   --spec 四步含义：1=sftp_get，2=generate_qa，3=retry_on_error，4=sftp_put。
@@ -115,10 +116,17 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     <CONTAINER_NAME>-task-<时间戳>-<PID> 的独立名字，不占常驻容器名。
   * prepare_name：同名常驻容器 running 时拒绝启动（提示用 ./run.sh logs 或 stop）；
     exited 时先 archive_logs 再清理，然后继续启动。
+  * stop/rm 对 running 容器先执行 docker stop -t STOP_TIMEOUT（默认 30s）发 SIGTERM，
+    应用侧 cli._run_with_graceful_shutdown 把取消传播到批次：置取消事件、停心跳、
+    跑收尾清理、释放 fcntl 锁，状态分片写 failure 而非停在 phase=running；
+    等待结束后才 archive_logs 并 docker rm -f。不要用 docker kill 代替，
+    否则 finally 收尾与远端 .part 清理都不执行。
   * archive_logs 把 docker logs --timestamps 追加到挂载卷内持久文件
     MQ_RUN_LOG（默认 <项目根>/output/run.log），容器删掉数据不丢；
     每次归档头写入 image=<镜像引用> 与 commit=<SOURCE_REVISION>，因为镜像 tag
     不绑定源码版本，排障/回滚据此定位跑的是哪一版代码；
+    SOURCE_REVISION 回落链为「显式环境变量 > git rev-parse > 项目根 REVISION 文件 > unknown」，
+    无 .git 的 codeload/自包含归档由 REVISION 提供版本（发布流程更新，与 __version__ 同源）；
     trim_run_log 在超过 RUN_LOG_MAX_BYTES（默认 20 MiB）时只保留最近一半。
   * 后台模式不使用 --rm：排查用 ./run.sh logs 或 less output/run.log；
     排查完 ./run.sh stop，下次 ./run.sh 会归档旧日志再重建。
@@ -177,7 +185,9 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   `./run.sh exec python3 -m marketing_qa.runtime.healthcheck` 打印
   `healthcheck: healthy - ...` 且退出码 0；
   `./run.sh alert` 在状态正常时打印 `ok: 各业务线状态正常` 且退出码 0。
-  `./run.sh check` 还会先打印「项目根自检通过」；python -m ruff check . 通过。
+  `./run.sh check` 还会先打印「项目根自检通过」。
+  静态检查需先装开发依赖组：pip install -e '.[dev]'，再 python -m ruff check .；
+  ruff 不在 requirements.txt（运行时依赖唯一事实源）里，CI 工作流已包含这两步。
 
   告警闭环（HEALTHCHECK 默认不因单线失败判整体 unhealthy，需编排层主动调用）：
     */5 * * * * cd <项目根> && ./run.sh alert >/dev/null || 通知值班
@@ -190,13 +200,14 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   CONTAINER_NAME=marketing_qa           WORKING_DIR=/app
   DETACH=1                             SECCOMP_OPT=unconfined
   TZ=Asia/Shanghai                     STARTUP_CHECK_SECONDS=3
+  STOP_TIMEOUT=30                      stop 时等待应用优雅收尾的秒数
   PULL_POLICY=never                    RESTART_POLICY=unless-stopped
   MQ_RUN_LOG=<项目根>/output/run.log  RUN_LOG_MAX_BYTES=20971520
   DOCKER_LOG_LIMIT=1                   DOCKER_LOG_MAX_SIZE=10m
   DOCKER_LOG_MAX_FILE=3
   MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD=0（默认关闭）
   MARKETING_QA_ENV_FILE=...（自定义 .env 路径，CLI 与 HEALTHCHECK 同源）
-  SOURCE_REVISION=（默认 git rev-parse --short HEAD；写入归档日志头）
+  SOURCE_REVISION=（默认 git > REVISION 文件 > unknown；写入归档日志头）
 
   退出码：0 成功；2 配置/连接错误（含 .env 读取失败、契约键覆盖、认证失败）；
           3 运行失败（带 traceback）。常驻模式的批次异常由监督循环吞掉，

@@ -45,9 +45,9 @@ def compute_model_reserve(settings) -> float:
 
 def compute_batch_budget(settings) -> float:
     """未截断的理论预算（仅用于自检与容量对照，不直接作为超时上限）。"""
-    fetch_budget = (settings.delay_second
-                    + settings.retry_times * (settings.interval_seconds + SFTP_ATTEMPT_IO_OVERHEAD))
-    return (fetch_budget + compute_model_reserve(settings)
+    fetch_seconds = (settings.delay_second
+                     + settings.retry_times * (settings.interval_seconds + SFTP_ATTEMPT_IO_OVERHEAD))
+    return (fetch_seconds + compute_model_reserve(settings)
             + compute_upload_reserve(settings) + FINISH_MARGIN_SECONDS)
 
 

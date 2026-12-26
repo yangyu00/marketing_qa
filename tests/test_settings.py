@@ -67,7 +67,8 @@ class SettingsTest(unittest.TestCase):
             "ERROR_BAK_PATH", "SKIP_PATH", "REMOTE_INPUT_PATH", "REMOTE_OUTPUT_PATH",
             "SFTP_HOSTNAME", "SFTP_PORT", "SFTP_USERNAME", "SFTP_PASSWORD",
             "BASE_URL", "MODEL_NAME", "MODEL_KEY", "MODEL_TEMPERATURE",
-            "MODEL_TIMEOUT_SECONDS", "MODEL_MAX_RETRIES", "MAX_EMPTY_QA_RATIO",
+            "MODEL_TIMEOUT_SECONDS", "MODEL_MAX_RETRIES", "MODEL_CONCURRENCY",
+            "MAX_EMPTY_QA_RATIO",
         }
         self.assertEqual(required, set(conf))
         self.assertEqual(conf["INPUT_COLUMN_COUNT"], 38)

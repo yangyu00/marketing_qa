@@ -1,3 +1,4 @@
+# 核心规则与 .dockerignore 由 tests/test_doc_consistency.py 守卫，改这里请同步另一份
 .idea/
 .vscode/
 *.iml

@@ -111,6 +111,39 @@ class DocConsistencyTest(unittest.TestCase):
         for mode in declared:
             self.assertIn(mode, how, f"how_to_run.txt 缺少模式 {mode}")
 
+    def test_usage_lists_all_modes(self):
+        """usage() 的模式段必须覆盖 MODES 全集（含别名 rm）。"""
+        text = (ROOT / "run.sh").read_text(encoding="utf-8")
+        declared = set(re.search(r"MODES=\(([^)]*)\)", text).group(1).split())
+        usage = text.split("cat <<'EOF'", 1)[1].split("\nEOF", 1)[0]
+        for mode in declared:
+            self.assertIn(mode, usage, f"usage() 缺少模式 {mode}")
+
+    def test_ignore_rules_are_in_sync(self):
+        """两份忽略清单的核心规则由测试守卫，不再靠人工同步。"""
+        def rules(name: str) -> set[str]:
+            return {line.strip() for line in
+                    (ROOT / name).read_text(encoding="utf-8").splitlines()
+                    if line.strip() and not line.strip().startswith("#")}
+        gi, di = rules(".gitignore"), rules(".dockerignore")
+        core = {".idea/", ".vscode/", "*.iml", "__pycache__/", "*.py[cod]",
+                "inbox/", "output/", "*.log", "*.part", "*.tmp", "build/", "dist/"}
+        self.assertTrue(core <= gi, f".gitignore 缺少: {sorted(core - gi)}")
+        self.assertTrue(core <= di, f".dockerignore 缺少: {sorted(core - di)}")
+        for key in (".env", ".env.*", "!.env.example"):
+            self.assertIn(key, gi)
+            self.assertIn(key, di)
+
+    def test_revision_tracks_version_and_stop_timeout(self):
+        """无 .git 的交付包靠 REVISION 追溯版本；stop 必须走优雅关闭链路。"""
+        rev = (ROOT / "REVISION").read_text(encoding="utf-8").strip()
+        self.assertTrue(rev.startswith(__version__),
+                        f"REVISION={rev!r} 与 __version__={__version__!r} 不同源")
+        run_sh = (ROOT / "run.sh").read_text(encoding="utf-8")
+        self.assertIn("$PROJECT_ROOT/REVISION", run_sh)
+        self.assertIn("docker stop -t \"$STOP_TIMEOUT\"", run_sh)
+        self.assertIn("STOP_TIMEOUT=", (ROOT / "how_to_run.txt").read_text(encoding="utf-8"))
+
     def test_version_is_semver_like(self):
         self.assertRegex(__version__, r"^\d+\.\d+\.\d+$")
 

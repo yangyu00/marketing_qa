@@ -1,7 +1,8 @@
 """轻量 .env 加载（仅标准库）。
 
 规则：
-- 默认读取项目根（启动工作目录）下的 .env；文件不存在时静默跳过。
+- 默认读取 ``PROJECT_ROOT/.env``（项目根由 config/settings.py 唯一解析，非 cwd）；
+  文件不存在时静默跳过。
 - 路径唯一解析点 ``env_file_path()``：``MARKETING_QA_ENV_FILE`` 指定时优先，
   否则用 ``DEFAULT_ENV_PATH``。CLI 的 ``--env-file`` 只作用于当前 CLI 进程，
   不写回该环境键；容器常驻部署由 ``run.sh`` 注入 ``-e MARKETING_QA_ENV_FILE``，

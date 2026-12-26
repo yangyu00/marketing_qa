@@ -13,6 +13,10 @@ dynamic = ["version", "dependencies"]
 version = {attr = "marketing_qa.__version__"}
 dependencies = {file = ["requirements.txt"]}
 
+[project.optional-dependencies]
+# 静态检查与离线回归的开发依赖；requirements.txt 仍是运行时依赖唯一事实源
+dev = ["ruff==0.9.10"]
+
 [tool.setuptools.packages.find]
 include = ["marketing_qa*"]
 

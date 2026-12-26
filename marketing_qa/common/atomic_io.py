@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import os
+from typing import Callable
 
 # 同进程多次重试不得复用同一个 .part 名（否则上次超时残留的同步写会被误覆盖）
 _PART_ATTEMPTS = itertools.count()
@@ -32,17 +33,26 @@ def is_cancelled(config) -> bool:
 
 
 @contextlib.contextmanager
-def atomic_text_write(path):
-    """产出 .part 文件句柄，正常退出后 os.replace；异常时清理半成品。"""
+def atomic_text_write(path, *, commit: Callable[[], bool] | None = None):
+    """产出 .part 文件句柄，正常退出且 ``commit()`` 为真时 os.replace。
+
+    ``commit`` 供「本轮无变化就不重写正式文件」的场景使用（如重分析无找回行）：
+    不提交时 .part 与异常路径一样被清理，绝不留下会被误读的半成品。
+    """
     tmp = part_path(path)
+    committed = False
     try:
         with open(tmp, "w", encoding="utf-8", newline="") as file:
             yield file
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
+        if commit is None or commit():
+            os.replace(tmp, path)
+            committed = True
+    finally:
+        if not committed:
+            try:
+                os.remove(tmp)
+            except FileNotFoundError:
+                pass
 
 
 def atomic_download(fetch_to_part, target, cancel_check=None) -> bool:

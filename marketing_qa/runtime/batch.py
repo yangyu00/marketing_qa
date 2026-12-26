@@ -79,9 +79,9 @@ def task_pipeline(settings, trigger_time: datetime,
                   fetch_deadline: datetime | None = None):
     """构造四步流水线；按业务线取请求级配额，注入取消事件与取数截止时间。"""
     cfg = settings.transport_config(trigger_time)
-    cfg["MODEL_CLIENT"] = make_model_api(
-        cfg, model_quota.quota_for(settings.profile),
-        concurrency=settings.model_concurrency)
+    # 并发上限由 cfg["MODEL_CONCURRENCY"] 单源提供，与配额对象的 limit 同源，
+    # 不再额外传一份 concurrency 参数，避免 transport_config 投影漏键时隐性 KeyError。
+    cfg["MODEL_CLIENT"] = make_model_api(cfg, model_quota.quota_for(settings.profile))
     if cancel_event is not None:
         cfg["CANCEL_EVENT"] = cancel_event
     if fetch_deadline is not None:
@@ -155,6 +155,13 @@ async def execute_batch(settings, trigger_time: datetime, *, spec: int = 0,
                 if observe:
                     batch_status.record_result(
                         settings, "failure", f"批次超期: {exc}", owner=status_owner)
+                raise
+            except asyncio.CancelledError:
+                # 进程收到 SIGTERM/SIGINT 或外层取消：状态分片不能停在 phase=running
+                if observe:
+                    batch_status.record_result(
+                        settings, "failure", "批次被取消（进程终止或外层取消）",
+                        owner=status_owner)
                 raise
             except Exception as exc:
                 if observe:

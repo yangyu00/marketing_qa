@@ -2,8 +2,9 @@
 
 - 轮数与间隔来自 ``MQ_RETRY_ROUNDS`` / ``MQ_RETRY_INTERVAL_SECONDS``；
 - 每轮把成功行追加到主产物、剩余行原子写回 ERROR（ERROR_BAK 轮转）；
+- 无找回行的轮次不重写任何正式文件：ERROR 集合不变，跳过主产物全量复制与明细轮转；
 - 与阶段 2 共用提示词注册中心、模型客户端、跨进程配额与分块处理流程；
-- 主产物按「流式复制旧内容 + 逐行追加 → .part → os.replace」原子写出；
+- 有找回行时主产物按「流式复制旧内容 + 逐行追加 → .part → os.replace」原子写出；
 - 收尾判定 ``MQ_MAX_EMPTY_QA_RATIO``：重分析之后仍超阈值则抛错阻止回传，
   但保留主产物 / ERROR 明细，供 ``--spec 3`` 继续重分析或 ``--spec 4`` 定点重传。
 """
@@ -73,11 +74,13 @@ async def retry_on_error(config):
             await asyncio.sleep(interval)
         recovered = 0
         remaining = 0
-        with atomic_text_write(output_path) as csv_file:
+        # commit 在 contextmanager 退出时读取 recovered 的最终值：本轮无找回行则
+        # 主产物与 ERROR 明细都不提交，.part 直接清理，省掉一次全量复制与轮转。
+        with atomic_text_write(output_path, commit=lambda: recovered > 0) as csv_file:
             if os.path.exists(output_path):
                 with open(output_path, "r", encoding="utf-8") as existing:
                     shutil.copyfileobj(existing, csv_file)
-            with atomic_text_write(bak_path) as bak_file:
+            with atomic_text_write(bak_path, commit=lambda: recovered > 0) as bak_file:
                 async for result in iter_row_results(
                         config, client, error_path, expected_columns,
                         error_cls=RetryStageError):
@@ -88,6 +91,10 @@ async def retry_on_error(config):
                         bak_file.write(tsv_line(result.raw))
                         remaining += 1
 
+        if not recovered:
+            logger.info("第 %d/%d 轮重分析无找回行，跳过主产物与 ERROR 明细重写",
+                        round_no, rounds)
+            continue
         os.replace(bak_path, error_path)
         total_recovered += recovered
         logger.info("第 %d/%d 轮重分析：找回 %d 行，剩余 ERROR %d 行",

@@ -10,9 +10,11 @@
   只有平台级键（凭据、并发、保留期、可观测性、两个本地目录等）接受同名覆盖。
 - ``_SETTINGS_FIELDS`` / ``_MODEL_FIELDS`` / ``_SFTP_FIELDS`` 只声明键名与类型，
   默认值由 ``dataclasses.fields()`` 派生。
-- 项目根 = 模块导入时的启动工作目录（容器 ``-w /app``，裸机在项目根运行）。
-  求值早于 ``apply_env_file()``，故 ``MQ_PROJECT_ROOT`` 只能来自进程环境变量。
-- ``transport_config()`` 是流水线任务唯一的运行时配置来源，含已解析好的全部路径。
+- 项目根由 ``_resolve_project_root()`` 唯一解析：显式 ``MQ_PROJECT_ROOT`` >
+  含 ``pyproject.toml`` 的包根 > cwd；模块导入时求值，早于 ``apply_env_file()``，
+  故 ``MQ_PROJECT_ROOT`` 只能来自进程环境变量。
+- ``transport_config()`` 是流水线任务唯一的运行时配置来源，含已解析好的全部路径
+  与客户端回落分支所需的所有键（如 ``MODEL_CONCURRENCY``）。
 """
 
 from __future__ import annotations
@@ -244,6 +246,7 @@ class Settings:
             "MODEL_TEMPERATURE": self.model.temperature,
             "MODEL_TIMEOUT_SECONDS": self.model.timeout_seconds,
             "MODEL_MAX_RETRIES": self.model.max_retries,
+            "MODEL_CONCURRENCY": self.model_concurrency,
             "MAX_EMPTY_QA_RATIO": self.max_empty_qa_ratio,
         }
 

@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import calendar
 import logging
+import signal
 import sys
 import time
 from datetime import datetime, timedelta
@@ -286,6 +287,44 @@ def _classify_failure(exc: BaseException):
     return None
 
 
+async def _run_with_graceful_shutdown(main_coro) -> None:
+    """SIGTERM / SIGINT 触发主任务取消，让批次 finally 走完收尾后再退出。
+
+    容器 ``docker stop`` 先发 SIGTERM：取消会沿 ``run_all_scheduled`` →
+    ``_supervise_profile`` → ``execute_batch`` 传播，后者 set 取消事件、停心跳、
+    跑保留期清理、释放 fcntl 锁，并给残留同步 IO 留 ``cancel_grace_seconds``。
+    重复信号只生效一次，避免二次取消打断 finally。
+    """
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(main_coro)
+    stop_requested = False
+
+    def _request_stop() -> None:
+        nonlocal stop_requested
+        if stop_requested:
+            return
+        stop_requested = True
+        logger.warning("收到终止信号，触发优雅取消（等待批次收尾）")
+        task.cancel()
+
+    signals = (signal.SIGTERM, signal.SIGINT)
+    for sig in signals:
+        try:
+            loop.add_signal_handler(sig, _request_stop)
+        except (NotImplementedError, RuntimeError, ValueError):
+            logger.debug("信号 %s 无法注册处理器，已跳过", sig)
+    try:
+        await task
+    except asyncio.CancelledError:
+        logger.info("优雅取消完成，进程正常退出")
+    finally:
+        for sig in signals:
+            try:
+                loop.remove_signal_handler(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+
+
 def main(argv: list | None = None) -> int:
     args = parse_args(argv)
     configure_logging(args.log_level)
@@ -313,7 +352,7 @@ def main(argv: list | None = None) -> int:
         return 2
 
     try:
-        asyncio.run(run(settings_map, args))
+        asyncio.run(_run_with_graceful_shutdown(run(settings_map, args)))
     except (ConfigurationError, SftpConnectionError) as exc:
         print(f"配置/连接错误: {exc}", file=sys.stderr)
         return 2
