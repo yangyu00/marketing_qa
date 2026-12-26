@@ -25,6 +25,9 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   * 镜像已 load 或已 build，docker CLI 与 daemon 可用；
     自包含归档标签 docker.io/library/marketing_qa:selfcontained（可用 IMAGE 覆盖；
     PULL_POLICY=never 只用本地已 load 的引用）。
+  * 首次部署需先取得镜像：由项目根 Dockerfile 构建出 IMAGE 默认标签的引用，
+    或由部署方提供自包含归档（获取渠道 / 责任人占位：<镜像归档提供方>）；
+    run.sh 只按 --pull 使用已有本地引用，不负责构建。
   * run.sh 放在项目根目录；项目根默认是 run.sh 所在目录（可用
     PROJECT_ROOT_OVERRIDE 覆盖），容器内工作目录 WORKING_DIR 默认 /app。
   * 整个项目目录以 -v <项目根>:/app 挂进容器，源码、.env、inbox/、output/
@@ -32,7 +35,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     镜像内的源码副本只用于脱卷时让 HEALTHCHECK 仍能启动，实际执行代码以挂卷
     为准，因此镜像 tag 与运行代码没有版本绑定关系；排障/回滚请记录项目根的
     commit 或源码版本号，不要以镜像 tag 判断跑的是哪一版。
-  * 项目根由 MQ_PROJECT_ROOT 显式指定时优先，否则等于启动工作目录；
+  * 项目根由 MQ_PROJECT_ROOT 显式指定时优先，否则取含 pyproject.toml 的包根（容器挂卷即 /app），仅源码非标准布局时回落启动工作目录；
     容器挂卷运行不安装包，也不需要设置 MQ_PROJECT_ROOT。
   * 容器名固定为 marketing_qa（CONTAINER_NAME 可覆盖）。
 
@@ -60,7 +63,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
       DETACH, SECCOMP_OPT, TZ, STARTUP_CHECK_SECONDS,
       MQ_RUN_LOG, RUN_LOG_MAX_BYTES, RESTART_POLICY,
       DOCKER_LOG_LIMIT, DOCKER_LOG_MAX_SIZE, DOCKER_LOG_MAX_FILE,
-      MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD, MARKETING_QA_ENV_FILE, PULL_POLICY
+      MARKETING_QA_FAILURE_UNHEALTHY_THRESHOLD, MARKETING_QA_ENV_FILE, PULL_POLICY, SOURCE_REVISION
       全局选项 --seccomp <值> 与 SECCOMP_OPT 等价。
   * 未设置或留空时由 run.sh 的变量赋值行回落默认值（见 usage() 与第 7 节参数速查）；
     DETACH 只允许 0/1、STARTUP_CHECK_SECONDS 只允许非负整数，越界以退出码 2 退出。
@@ -88,6 +91,7 @@ marketing_qa 容器运行说明（run.sh 使用手册）
     help            显示 usage()
 
   --spec 四步含义：1=sftp_get，2=generate_qa，3=retry_on_error，4=sftp_put。
+  --once 的日期参数除 YYYY-MM-DD 外，还接受 YYYYMMDD 与 YYYYMMDD000000（cli.py::parse_trigger_date 的解析格式）。
 
   DETACH 默认 1（后台）：docker run -d，不加 --rm，失败时容器与日志都保留；
   DETACH=0 为前台：加 --rm -i [-t]，退出即清理。
@@ -174,7 +178,6 @@ marketing_qa 容器运行说明（run.sh 使用手册）
   `healthcheck: healthy - ...` 且退出码 0；
   `./run.sh alert` 在状态正常时打印 `ok: 各业务线状态正常` 且退出码 0。
   `./run.sh check` 还会先打印「项目根自检通过」；python -m ruff check . 通过。
-  push / PR 由 .github/workflows/ci.yml 在 Python 3.11/3.12 上自动跑同一组检查。
 
   告警闭环（HEALTHCHECK 默认不因单线失败判整体 unhealthy，需编排层主动调用）：
     */5 * * * * cd <项目根> && ./run.sh alert >/dev/null || 通知值班

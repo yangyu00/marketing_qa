@@ -32,7 +32,7 @@
 | 回传重试 | `pipeline/upload.py` 与取数侧对称：认证/信道类快速失败，连接暂不可用与传输中断按 `MQ_UPLOAD_RETRY_TIMES` / `MQ_UPLOAD_INTERVAL_SECONDS` 重试；put 失败清理远端 `.part` |
 | 故障保护 | ERROR 明细由 `pipeline/retry.py` 按 `MQ_RETRY_ROUNDS` 有限轮重分析；收尾时若空结果占比仍超过 `MQ_MAX_EMPTY_QA_RATIO` 才判批次失败、不回传，主产物与 ERROR 明细保留，可用 `--spec 3` 继续重分析或 `--spec 4` 定点重传 |
 | 启动补跑 | 日 / 月调度通用：启动时检测「最近窗口已过触发时刻且产物缺失」立即补跑一次，用漏掉窗口的触发时刻而非「今天」（`MQ_CATCH_UP_ON_START` 可关），进程内每线最多一次，不引入 last_run 状态机 |
-| 测试 | `tests/` 全离线 unittest 回归套件，含注入假模型客户端的全链路回归、输出定长契约 / 解析回滚、按线配额、统一批次链路与状态分片守卫、墙上钟分片与本地 `.part` 唯一性、远端 `.part` 清理，以及文档 / 实现 / run.sh 模式清单口径一致性自检；`.github/workflows/ci.yml` 在 Python 3.11/3.12 上跑 ruff 静态检查、`compileall`、全量回归与 `--check` 自检 |
+| 测试 | `tests/` 全离线 unittest 回归套件，含注入假模型客户端的全链路回归、输出定长契约 / 解析回滚、按线配额、统一批次链路与状态分片守卫、墙上钟分片与本地 `.part` 唯一性、远端 `.part` 清理，以及文档 / 实现 / run.sh 模式清单口径一致性自检 |
 
 ---
 
@@ -114,7 +114,6 @@ ERROR 明细，由重分析收尾守卫按空结果比例判定是否属于模�
 ├── .gitignore / .dockerignore       # 忽略 .idea/、.env、inbox/、output/、日志与 .part/.tmp
 ├── README.md / how_to_run.txt       # 架构与数据契约 / 容器运行与排障
 ├── Dockerfile / run.sh              # 运行时镜像 / 一键启动脚本
-├── .github/workflows/ci.yml         # CI：ruff / compileall / 离线回归 / --check
 ├── io_samples/marketing/            # 输入 / 输出对照样例（6 条记录，含字段内换行）
 ├── inbox/                           # SFTP 拉回的当天输入（运行期生成，已忽略）
 ├── output/                          # 唯一输出目录（运行期生成，已忽略；含锁/状态/配额 token）
@@ -274,7 +273,7 @@ SFTP 连接超时（连接 / banner / 认证 30s、信道 60s）是 `clients/sft
 | 本地 `.part` 被超时残留线程与新一轮重试同时写 | `atomic_io.part_path()` 带 PID + 递增序号，与远端回传侧同口径；`tests/test_hardening.py` 守卫唯一性 |
 | 版本与运行代码对不上 | 镜像只装 `marketing_qa/` 包副本，运行代码始终由挂卷项目根提供；`run.sh` 归档日志头写入镜像引用与 `SOURCE_REVISION`（默认 `git rev-parse --short HEAD`），一次性模式用 `--no-healthcheck` 关闭镜像级健康检查 |
 | 磁盘无界 | 启动前 / `--cleanup-only` 由 `cleanup_many` 一次扫描，常驻每批次按线清理；活跃 `.part/.tmp` 统一 1 小时保护；`run.log` 与容器 json-file 日志各自轮转 |
-| 改动没人兜底 | `.github/workflows/ci.yml` 在 Python 3.11/3.12 上跑 ruff、`compileall`、121 项离线回归（含文档一致性守卫）与 `--check` 自检 |
+| 改动没人兜底 | `tests/` 全离线 unittest 回归（122 项，含 `tests/test_doc_consistency.py` 的文档一致性守卫）与 `--check` 自检 |
 
 回传阶段失败（主产物已落正式名）**不在**启动补跑范围内：由告警暴露后用
 `python3 -m marketing_qa --once <日期> --profile marketing --spec 4` 定点重传，

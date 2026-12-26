@@ -47,7 +47,7 @@ class DocConsistencyTest(unittest.TestCase):
                          f".env 不得启用契约键: {sorted(real & contract_keys)}")
 
     def test_optional_platform_key_is_allowed_in_env(self):
-        """守卫必须允许 .env 追加合法的平台级键（回归：曾因 len==8 硬断言误报）。"""
+        """守卫必须允许 .env 追加合法的平台级键。"""
         from marketing_qa.config import settings as cfg
         self.assertIn("MQ_RETENTION_DAYS", cfg._KEY_BY_ATTR.values())
         self.assertIn("MQ_CATCH_UP_ON_START", cfg._KEY_BY_ATTR.values())

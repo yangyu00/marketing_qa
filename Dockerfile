@@ -10,13 +10,10 @@ RUN apt-get update \
 
 WORKDIR /app
 
-# ---- 依赖层（单独成层）----
-# requirements.txt 唯一事实源：aiohttp==3.13.5 / paramiko==3.5.1
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt \
     && rm -f /tmp/requirements.txt
 
-# ---- 源码层（在依赖层之后）----
 # 脱卷时只需 marketing_qa/ 包让 HEALTHCHECK 可启动；运行期 -v <项目根>:/app
 # 挂卷覆盖 /app，源码、脚本、文档、样例、测试与 .env 均由宿主机项目根提供，
 # 镜像不再冗余携带它们。.dockerignore 仍排除 .env/.env.*、IDE/VCS/缓存/本地产物。
